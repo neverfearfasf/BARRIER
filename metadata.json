@@ -1,0 +1,6 @@
+{
+  "name": "BARRIER — Neverfear Productions",
+  "description": "Online tactical barrier-placement board game by Neverfear Productions featuring 1v1, 1v1v1v1, and 2v2 Teams with passcode-protected lobbies.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
