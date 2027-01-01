@@ -24,28 +24,18 @@ const PEER_PREFIX = 'neverfear-barrier-';
 const BOT_NAMES = ['Vex', 'Kira', 'Nova', 'Zed', 'Astra', 'Rune'];
 const MAX_CHAT_HISTORY = 60;
 
-// PeerJS REPLACES its default ICE servers when `config` is passed, so include
-// multi-provider STUN plus Open Relay TURN (ports 80/443 TCP+UDP) for mobile
-// networks and symmetric NATs so 3-4 friends can all connect reliably.
+// PeerJS REPLACES its default ICE servers when `config` is passed, so preserve
+// PeerJS's built-in global TURN relays (eu-0/us-0) alongside fast multi-provider
+// STUN servers so 3-4 friends across Wi-Fi and mobile NATs can connect reliably.
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:global.stun.twilio.com:3478' },
   {
-    urls: 'turn:openrelay.metered.ca:80',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
+    urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'],
+    username: 'peerjs',
+    credential: 'peerjsp',
   },
 ];
 
@@ -53,6 +43,10 @@ const PEER_RTC_CONFIG: RTCConfiguration = {
   iceServers: ICE_SERVERS,
   iceCandidatePoolSize: 10,
 };
+
+const HOST_KEEPALIVE_MS = 10_000;
+const GUEST_PING_MS = 10_000;
+const MAX_SAME_HOST_RECONNECTS = 2;
 
 export type P2PEvent =
   | { type: 'status'; status: 'idle' | 'connecting' | 'connected' | 'error' }
@@ -155,8 +149,134 @@ export class BarrierP2PClient {
   private lastGuestState: GameSnapshot | null = null;
   private lastGuestChat: ChatMessage[] = [];
   private isMigrating = false;
+  private intentionalLeave = false;
+  private guestEpoch = 0;
+  private sameHostReconnectAttempts = 0;
+  private hostKeepaliveTimer: number | null = null;
+  private hostReconnectTimer: number | null = null;
+  private hostReconnectAttempts = 0;
+  private guestPingTimer: number | null = null;
+  private guestRetryTimer: number | null = null;
+  private guestActionSeq = 0;
+  private lobbyGraceTimers = new Map<string, number>();
+  private lifecycleBound = false;
   private handlers = new Set<EventHandler>();
   public status: 'idle' | 'connecting' | 'connected' | 'error' = 'idle';
+
+  private onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      this.ensureHostSignalingAlive();
+    }
+  };
+
+  private onBrowserOnline = () => {
+    this.ensureHostSignalingAlive();
+  };
+
+  private bindHostLifecycle() {
+    if (this.lifecycleBound || typeof window === 'undefined') return;
+    this.lifecycleBound = true;
+    window.addEventListener('online', this.onBrowserOnline);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
+    this.hostKeepaliveTimer = window.setInterval(() => {
+      this.ensureHostSignalingAlive();
+    }, HOST_KEEPALIVE_MS);
+  }
+
+  private unbindHostLifecycle() {
+    if (this.hostKeepaliveTimer !== null) {
+      window.clearInterval(this.hostKeepaliveTimer);
+      this.hostKeepaliveTimer = null;
+    }
+    if (this.hostReconnectTimer !== null) {
+      window.clearTimeout(this.hostReconnectTimer);
+      this.hostReconnectTimer = null;
+    }
+    this.hostReconnectAttempts = 0;
+    if (!this.lifecycleBound || typeof window === 'undefined') return;
+    this.lifecycleBound = false;
+    window.removeEventListener('online', this.onBrowserOnline);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
+  }
+
+  private clearGuestTimers() {
+    if (this.guestPingTimer !== null) {
+      window.clearInterval(this.guestPingTimer);
+      this.guestPingTimer = null;
+    }
+    if (this.guestRetryTimer !== null) {
+      window.clearTimeout(this.guestRetryTimer);
+      this.guestRetryTimer = null;
+    }
+  }
+
+  private clearLobbyGraceTimer(playerId?: string) {
+    if (playerId !== undefined) {
+      const t = this.lobbyGraceTimers.get(playerId);
+      if (t !== undefined) {
+        window.clearTimeout(t);
+        this.lobbyGraceTimers.delete(playerId);
+      }
+      return;
+    }
+    for (const t of this.lobbyGraceTimers.values()) {
+      window.clearTimeout(t);
+    }
+    this.lobbyGraceTimers.clear();
+  }
+
+  private ensureHostSignalingAlive() {
+    if (!this.isHostMode || !this.hostRoom || !this.peer) return;
+    const peer = this.peer;
+    if (peer.destroyed || !peer.disconnected) return;
+    this.scheduleHostReconnect(peer);
+  }
+
+  private scheduleHostReconnect(peer: Peer) {
+    if (this.peer !== peer || peer.destroyed || !peer.disconnected) return;
+    if (this.hostReconnectTimer !== null) return;
+    const delay = Math.min(8000, 1200 * Math.pow(1.6, this.hostReconnectAttempts));
+    this.hostReconnectAttempts = Math.min(this.hostReconnectAttempts + 1, 6);
+    this.hostReconnectTimer = window.setTimeout(() => {
+      this.hostReconnectTimer = null;
+      if (this.peer !== peer || peer.destroyed || !peer.disconnected) return;
+      try {
+        peer.reconnect();
+      } catch {
+        // retry on next keepalive tick
+      }
+    }, delay);
+  }
+
+  private attachHostConnection(conn: DataConnection) {
+    conn.on('data', (raw) => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+      const msg = raw as Record<string, unknown>;
+      if (msg.type === 'ping') {
+        this.sendConn(conn, { type: 'pong', t: msg.t });
+        return;
+      }
+      void this.handleIncomingOnHost(conn, msg);
+    });
+    conn.on('error', () => {
+      // Never let a single flaky guest connection disrupt the host or other friends
+    });
+    conn.on('close', () => {
+      const room = this.hostRoom;
+      if (!room) return;
+      const pid = room.connToPlayer.get(conn);
+      if (!pid) return;
+      room.connToPlayer.delete(conn);
+      // Only mark guest offline if this closing socket is still their active socket
+      if (room.conns.get(pid) === conn) {
+        this.removeGuestFromRoom(room, pid, false);
+      }
+    });
+  }
 
   public onEvent(handler: EventHandler): () => void {
     this.handlers.add(handler);
@@ -174,6 +294,10 @@ export class BarrierP2PClient {
   }
 
   private teardown(preserveGuestSnapshot = false) {
+    this.guestActionSeq++;
+    this.unbindHostLifecycle();
+    this.clearGuestTimers();
+    this.clearLobbyGraceTimer();
     if (this.hostRoom) {
       this.clearHostTimers(this.hostRoom);
       for (const conn of this.hostRoom.conns.values()) {
@@ -208,6 +332,8 @@ export class BarrierP2PClient {
       this.lastGuestState = null;
       this.lastGuestChat = [];
       this.isMigrating = false;
+      this.guestEpoch = 0;
+      this.sameHostReconnectAttempts = 0;
     }
   }
 
@@ -434,6 +560,8 @@ export class BarrierP2PClient {
     const player = room.state.players.find((p) => p.id === playerId);
     if (!player) return;
 
+    this.clearLobbyGraceTimer(playerId);
+
     const conn = room.conns.get(playerId);
     if (conn) {
       room.connToPlayer.delete(conn);
@@ -471,6 +599,32 @@ export class BarrierP2PClient {
       return;
     }
 
+    if (!voluntary && room.state.phase === 'lobby') {
+      // Hold seat + token briefly so a transient WebRTC blip lets them seamlessly rejoin
+      room.state = {
+        ...room.state,
+        players: room.state.players.map((p) =>
+          p.id === playerId ? { ...p, connected: false } : p
+        ),
+      };
+      this.broadcastRoom(room, { type: 'room:state', state: room.state });
+      const timer = window.setTimeout(() => {
+        this.lobbyGraceTimers.delete(playerId);
+        if (this.hostRoom !== room || room.state.phase !== 'lobby' || room.conns.has(playerId)) return;
+        const stillThere = room.state.players.find((p) => p.id === playerId);
+        if (!stillThere) return;
+        room.tokens.delete(playerId);
+        room.state = {
+          ...room.state,
+          players: room.state.players.filter((p) => p.id !== playerId),
+        };
+        this.pushSystemMessage(room, `${stillThere.name} left the lobby.`);
+        this.broadcastRoom(room, { type: 'room:state', state: room.state });
+      }, 15_000);
+      this.lobbyGraceTimers.set(playerId, timer);
+      return;
+    }
+
     room.tokens.delete(playerId);
     room.state = {
       ...room.state,
@@ -499,6 +653,7 @@ export class BarrierP2PClient {
       if (typeof msg.playerId === 'string' && typeof msg.playerToken === 'string') {
         const existing = this.getAuthenticatedPlayer(room, msg.playerId, msg.playerToken);
         if (existing) {
+          this.clearLobbyGraceTimer(existing.id);
           const prevConn = room.conns.get(existing.id);
           if (prevConn && prevConn !== conn) {
             room.connToPlayer.delete(prevConn);
@@ -751,6 +906,7 @@ export class BarrierP2PClient {
       const target = room.state.players.find((p) => p.id === targetId);
       if (!target || target.id === actor.id) return;
       if (!target.isBot) {
+        this.clearLobbyGraceTimer(target.id);
         const targetConn = room.conns.get(target.id);
         if (targetConn) {
           this.sendConn(targetConn, { type: 'room:kicked', message: 'You were removed from the lobby by the host.' });
@@ -956,6 +1112,17 @@ export class BarrierP2PClient {
 
     peer.on('open', () => {
       if (this.peer !== peer) return;
+      this.hostReconnectAttempts = 0;
+      if (this.hostReconnectTimer !== null) {
+        window.clearTimeout(this.hostReconnectTimer);
+        this.hostReconnectTimer = null;
+      }
+      // PeerJS emits 'open' again after peer.reconnect() — never wipe the live room!
+      if (this.hostRoom) {
+        this.emit({ type: 'status', status: 'connected' });
+        return;
+      }
+
       const tokens = new Map<string, string>(handedTokens ?? []);
       tokens.set(myId, myToken);
       tokens.delete(oldHostId);
@@ -984,6 +1151,7 @@ export class BarrierP2PClient {
       this.hostRoom = room;
       this.isHostMode = true;
       this.isMigrating = false;
+      this.bindHostLifecycle();
 
       this.emit({ type: 'status', status: 'connected' });
       this.emit({ type: 'room:state', state: room.state });
@@ -992,29 +1160,32 @@ export class BarrierP2PClient {
     });
 
     peer.on('connection', (conn) => {
-      conn.on('data', (raw) => {
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
-        void this.handleIncomingOnHost(conn, raw as Record<string, unknown>);
-      });
-      conn.on('close', () => {
-        if (!this.hostRoom) return;
-        const pid = this.hostRoom.connToPlayer.get(conn);
-        if (pid) this.removeGuestFromRoom(this.hostRoom, pid, false);
-      });
+      if (this.peer !== peer) return;
+      this.attachHostConnection(conn);
     });
 
     peer.on('disconnected', () => {
-      if (this.peer === peer && !peer.destroyed) {
-        try {
-          peer.reconnect();
-        } catch {
-          // ignore
-        }
-      }
+      if (this.peer !== peer || peer.destroyed) return;
+      this.scheduleHostReconnect(peer);
     });
 
-    peer.on('error', () => {
+    peer.on('error', (err) => {
+      if (this.peer !== peer) return;
+      // Once hosting is live, never tear down the room or kick connected players
+      if (this.hostRoom) {
+        if (
+          err.type === 'network' ||
+          err.type === 'socket-error' ||
+          err.type === 'socket-closed' ||
+          err.type === 'server-error' ||
+          err.type === 'disconnected'
+        ) {
+          this.scheduleHostReconnect(peer);
+        }
+        return;
+      }
       this.isMigrating = false;
+      this.teardown();
       this.emit({ type: 'status', status: 'error' });
       this.emit({ type: 'room:kicked', message: 'Host migration failed. Please create a new lobby.' });
     });
@@ -1063,7 +1234,8 @@ export class BarrierP2PClient {
     const roomCode = snapshot.roomCode;
 
     this.teardown(true);
-    window.setTimeout(() => {
+    this.guestRetryTimer = window.setTimeout(() => {
+      this.guestRetryTimer = null;
       this.isMigrating = false;
       this.joinRoom({
         roomCode,
@@ -1088,6 +1260,7 @@ export class BarrierP2PClient {
     },
     attempt = 0
   ) {
+    this.intentionalLeave = false;
     this.teardown();
     this.emit({ type: 'status', status: 'connecting' });
 
@@ -1107,6 +1280,18 @@ export class BarrierP2PClient {
 
     peer.on('open', () => {
       if (this.peer !== peer) return;
+      this.hostReconnectAttempts = 0;
+      if (this.hostReconnectTimer !== null) {
+        window.clearTimeout(this.hostReconnectTimer);
+        this.hostReconnectTimer = null;
+      }
+      // CRITICAL: PeerJS fires 'open' again after peer.reconnect() (e.g. tab resume).
+      // Preserve the live lobby, host identity, and all connected friends!
+      if (this.hostRoom) {
+        this.emit({ type: 'status', status: 'connected' });
+        return;
+      }
+
       const hostPlayerId = makeUuid();
       const hostToken = randomBytesHex(20);
       const seat = getSeatConfigs(opts.mode)[0];
@@ -1165,6 +1350,7 @@ export class BarrierP2PClient {
       this.myPlayerId = hostPlayerId;
       this.myToken = hostToken;
       this.myName = playerName;
+      this.bindHostLifecycle();
 
       this.emit({ type: 'status', status: 'connected' });
       this.emit({
@@ -1179,32 +1365,31 @@ export class BarrierP2PClient {
     });
 
     peer.on('connection', (conn) => {
-      conn.on('data', (raw) => {
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
-        void this.handleIncomingOnHost(conn, raw as Record<string, unknown>);
-      });
-      conn.on('close', () => {
-        if (!this.hostRoom) return;
-        const pid = this.hostRoom.connToPlayer.get(conn);
-        if (pid) {
-          this.removeGuestFromRoom(this.hostRoom, pid, false);
-        }
-      });
+      if (this.peer !== peer) return;
+      this.attachHostConnection(conn);
     });
 
-    // Keep signaling socket alive so late-joining 3rd/4th friends always find this host
+    // Keep signaling socket alive so late-joining 2nd/3rd/4th friends always find this host
     peer.on('disconnected', () => {
-      if (this.peer === peer && !peer.destroyed) {
-        try {
-          peer.reconnect();
-        } catch {
-          // ignore
-        }
-      }
+      if (this.peer !== peer || peer.destroyed) return;
+      this.scheduleHostReconnect(peer);
     });
 
     peer.on('error', (err) => {
       if (this.peer !== peer) return;
+      // Once the lobby is open, never tear it down on transient or per-peer errors
+      if (this.hostRoom) {
+        if (
+          err.type === 'network' ||
+          err.type === 'socket-error' ||
+          err.type === 'socket-closed' ||
+          err.type === 'server-error' ||
+          err.type === 'disconnected'
+        ) {
+          this.scheduleHostReconnect(peer);
+        }
+        return;
+      }
       if (err.type === 'unavailable-id' && attempt < 4) {
         this.teardown();
         void this.createRoom(opts, attempt + 1);
@@ -1234,10 +1419,14 @@ export class BarrierP2PClient {
     }
 
     const isReconnect = Boolean(opts.playerId && opts.playerToken);
+    const targetEpoch = opts.epoch ?? 0;
+    this.intentionalLeave = false;
     this.teardown(isReconnect);
+    this.guestEpoch = targetEpoch;
     this.myName = sanitizeText(opts.playerName, 20) || 'Player';
     this.emit({ type: 'status', status: 'connecting' });
 
+    const seq = this.guestActionSeq;
     const peer = new Peer({
       config: PEER_RTC_CONFIG,
     });
@@ -1245,66 +1434,153 @@ export class BarrierP2PClient {
 
     let settled = false;
     let joinedAcked = false;
-    const isAttempt = (opts.epoch ?? 0) === 0 && !isReconnect;
-    let retriedOnce = false;
+    let attemptId = 0;
+    let unavailableRetries = 0;
+    let signalingRetries = 0;
+    let channelRetries = 0;
+    let pendingConnectWhenOpen = false;
     let timeoutId: number | null = null;
+    let retryTimerId: number | null = null;
 
-    const clearTimer = () => {
+    const clearTimers = () => {
       if (timeoutId !== null) {
         window.clearTimeout(timeoutId);
         timeoutId = null;
       }
+      if (retryTimerId !== null) {
+        window.clearTimeout(retryTimerId);
+        retryTimerId = null;
+      }
+    };
+
+    const startGuestPing = (conn: DataConnection) => {
+      if (this.guestPingTimer !== null) {
+        window.clearInterval(this.guestPingTimer);
+      }
+      this.guestPingTimer = window.setInterval(() => {
+        if (this.guestConn !== conn || !conn.open) return;
+        try {
+          conn.send({ type: 'ping', t: Date.now() });
+        } catch {
+          // ignore
+        }
+      }, GUEST_PING_MS);
+    };
+
+    const scheduleReconnectAttempt = (delayMs: number, notice?: string) => {
+      if (settled || joinedAcked || this.peer !== peer || this.guestActionSeq !== seq) return;
+      if (retryTimerId !== null) return;
+      if (notice) this.emit({ type: 'room:notice', message: notice });
+      retryTimerId = window.setTimeout(() => {
+        retryTimerId = null;
+        if (settled || joinedAcked || this.peer !== peer || this.guestActionSeq !== seq) return;
+        connectToHost();
+      }, delayMs);
     };
 
     const failJoin = (message: string, code?: string) => {
-      if (settled) return;
+      if (settled || this.guestActionSeq !== seq) return;
       settled = true;
-      clearTimer();
+      clearTimers();
+      if (isReconnect && this.lastGuestState) {
+        this.attemptFailoverMigration();
+        return;
+      }
       this.teardown();
       this.emit({ type: 'status', status: 'idle' });
       this.emit({ type: 'error', code, message });
     };
 
-    const connectToHost = () => {
-      if (this.peer !== peer || peer.destroyed) return;
-      if (peer.disconnected) {
-        try {
-          peer.reconnect();
-        } catch {
-          // ignore
-        }
+    const handleUnexpectedDisconnect = () => {
+      if (this.intentionalLeave || this.isMigrating || this.guestActionSeq !== seq) return;
+      clearTimers();
+      if (this.guestPingTimer !== null) {
+        window.clearInterval(this.guestPingTimer);
+        this.guestPingTimer = null;
       }
+      if (this.lastGuestState && this.sameHostReconnectAttempts < MAX_SAME_HOST_RECONNECTS) {
+        this.sameHostReconnectAttempts++;
+        const savedId = this.myPlayerId;
+        const savedToken = this.myToken;
+        const savedName = this.myName;
+        const roomCode = this.lastGuestState.roomCode;
+        const epoch = this.guestEpoch;
+        this.emit({ type: 'room:notice', message: 'Connection blinked — rejoining host...' });
+        this.teardown(true);
+        this.guestRetryTimer = window.setTimeout(() => {
+          this.guestRetryTimer = null;
+          if (this.intentionalLeave || this.isMigrating) return;
+          this.joinRoom({
+            roomCode,
+            playerName: savedName,
+            passcode: sanitizeText(opts.passcode, 16),
+            playerId: savedId,
+            playerToken: savedToken,
+            epoch,
+          });
+        }, 900 * this.sameHostReconnectAttempts);
+        return;
+      }
+      this.attemptFailoverMigration();
+    };
+
+    const connectToHost = () => {
+      if (settled || joinedAcked || this.peer !== peer || peer.destroyed || this.guestActionSeq !== seq) return;
+
+      // Never call peer.connect() while disconnected — wait for peer.on('open') after reconnect()
+      if (peer.disconnected || !peer.open) {
+        pendingConnectWhenOpen = true;
+        if (peer.disconnected) {
+          try {
+            peer.reconnect();
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
+      pendingConnectWhenOpen = false;
+      const myAttempt = ++attemptId;
+
       if (this.guestConn) {
+        const old = this.guestConn;
+        this.guestConn = null;
         try {
-          this.guestConn.close();
+          old.close();
         } catch {
           // ignore
         }
       }
 
-      clearTimer();
+      clearTimers();
       timeoutId = window.setTimeout(() => {
-        if (settled || joinedAcked || this.peer !== peer) return;
-        if (isAttempt && !retriedOnce) {
-          retriedOnce = true;
-          this.emit({ type: 'room:notice', message: 'Still connecting — retrying via relay...' });
-          connectToHost();
+        if (settled || joinedAcked || attemptId !== myAttempt || this.peer !== peer || this.guestActionSeq !== seq) {
+          return;
+        }
+        if (channelRetries < 2) {
+          channelRetries++;
+          scheduleReconnectAttempt(600, 'Still connecting — retrying relay...');
           return;
         }
         failJoin(
           `Could not connect to lobby "${cleanCode}". Ask the host to keep the lobby tab open and double-check the code.`,
           'ROOM_NOT_FOUND'
         );
-      }, 12_000);
+      }, 10_000);
 
-      const conn = peer.connect(peerIdForRoom(cleanCode, opts.epoch ?? 0), {
+      const conn = peer.connect(peerIdForRoom(cleanCode, targetEpoch), {
         reliable: true,
         serialization: 'json',
       });
+      if (!conn) {
+        pendingConnectWhenOpen = true;
+        return;
+      }
       this.guestConn = conn;
 
       conn.on('open', () => {
-        if (this.guestConn !== conn) return;
+        if (this.guestConn !== conn || attemptId !== myAttempt) return;
         conn.send({
           type: 'room:join',
           roomCode: cleanCode,
@@ -1316,8 +1592,10 @@ export class BarrierP2PClient {
       });
 
       conn.on('data', (raw) => {
+        if (this.guestConn !== conn) return;
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
         const msg = raw as Record<string, unknown>;
+        if (msg.type === 'pong') return;
 
         if (msg.type === 'host:handoff') {
           this.attemptFailoverMigration(
@@ -1331,12 +1609,15 @@ export class BarrierP2PClient {
         if (msg.type === 'room:joined') {
           settled = true;
           joinedAcked = true;
-          clearTimer();
+          this.sameHostReconnectAttempts = 0;
+          clearTimers();
+          startGuestPing(conn);
           this.isHostMode = false;
           this.myPlayerId = msg.playerId as string;
           this.myToken = msg.playerToken as string;
           this.lastGuestState = msg.state as GameSnapshot;
           this.lastGuestChat = (msg.chat as ChatMessage[]) ?? [];
+          this.guestEpoch = this.lastGuestState.migrationEpoch ?? targetEpoch;
           this.emit({ type: 'status', status: 'connected' });
           this.emit({
             type: 'room:joined',
@@ -1362,11 +1643,13 @@ export class BarrierP2PClient {
           return;
         }
         if (msg.type === 'room:left') {
+          this.intentionalLeave = true;
           this.teardown();
           this.emit({ type: 'room:left' });
           return;
         }
         if (msg.type === 'room:kicked') {
+          this.intentionalLeave = true;
           const message = (msg.message as string) || 'Removed by host.';
           this.teardown();
           this.emit({ type: 'room:kicked', message });
@@ -1382,7 +1665,7 @@ export class BarrierP2PClient {
               code === 'GAME_STARTED');
           if (isJoinReject) {
             settled = true;
-            clearTimer();
+            clearTimers();
             this.teardown();
             this.emit({ type: 'status', status: 'idle' });
           }
@@ -1396,10 +1679,10 @@ export class BarrierP2PClient {
       });
 
       conn.on('error', () => {
-        if (this.guestConn !== conn || joinedAcked) return;
-        if (isAttempt && !retriedOnce) {
-          retriedOnce = true;
-          connectToHost();
+        if (this.guestConn !== conn || attemptId !== myAttempt || joinedAcked || settled) return;
+        if (channelRetries < 2) {
+          channelRetries++;
+          scheduleReconnectAttempt(1100, 'Connection blocked — retrying via relay...');
           return;
         }
         failJoin(
@@ -1409,39 +1692,87 @@ export class BarrierP2PClient {
       });
 
       conn.on('close', () => {
-        if (this.guestConn !== conn) return;
-        if (this.myPlayerId && !this.isMigrating) {
-          this.attemptFailoverMigration();
+        if (this.guestConn !== conn || this.guestActionSeq !== seq) return;
+        if (joinedAcked) {
+          handleUnexpectedDisconnect();
           return;
         }
-        if (!joinedAcked && !settled) {
-          if (isAttempt && !retriedOnce) {
-            retriedOnce = true;
-            this.emit({ type: 'room:notice', message: 'Connection dropped — retrying...' });
-            connectToHost();
-          } else {
-            failJoin(
-              `Connection to lobby "${cleanCode}" closed before joining. Ask the host to keep the lobby tab open.`,
-              'ROOM_NOT_FOUND'
-            );
-          }
+        if (attemptId !== myAttempt || settled) return;
+        if (channelRetries < 2) {
+          channelRetries++;
+          scheduleReconnectAttempt(1200, 'Connection dropped — retrying...');
+          return;
         }
+        failJoin(
+          `Connection to lobby "${cleanCode}" closed before joining. Ask the host to keep the lobby tab open.`,
+          'ROOM_NOT_FOUND'
+        );
       });
     };
 
     peer.on('open', () => {
-      if (this.peer !== peer) return;
-      connectToHost();
+      if (this.peer !== peer || this.guestActionSeq !== seq) return;
+      // Never tear down an already-open P2P DataChannel just because signaling reconnected!
+      if (joinedAcked) return;
+      if (!this.guestConn || pendingConnectWhenOpen) {
+        connectToHost();
+      }
     });
 
     peer.on('error', (err) => {
-      if (this.peer !== peer) return;
-      const notFound = err.type === 'peer-unavailable';
+      if (this.peer !== peer || this.guestActionSeq !== seq) return;
+      // Once the P2P DataChannel is open, signaling errors do NOT break the match
+      if (joinedAcked) return;
+
+      if (err.type === 'peer-unavailable') {
+        if (unavailableRetries < 3) {
+          unavailableRetries++;
+          clearTimers();
+          scheduleReconnectAttempt(1300 + unavailableRetries * 450, 'Finding host lobby — retrying...');
+          return;
+        }
+        failJoin(
+          `Lobby "${cleanCode}" wasn't found. Check the code and ask the host to keep their tab open.`,
+          'ROOM_NOT_FOUND'
+        );
+        return;
+      }
+
+      if (
+        err.type === 'network' ||
+        err.type === 'socket-error' ||
+        err.type === 'socket-closed' ||
+        err.type === 'server-error' ||
+        err.type === 'disconnected' ||
+        err.type === 'webrtc'
+      ) {
+        if (signalingRetries < 3) {
+          signalingRetries++;
+          clearTimers();
+          if (err.type === 'webrtc') {
+            scheduleReconnectAttempt(1200, 'Retrying peer connection...');
+          } else {
+            pendingConnectWhenOpen = true;
+            retryTimerId = window.setTimeout(() => {
+              retryTimerId = null;
+              if (settled || joinedAcked || this.peer !== peer || this.guestActionSeq !== seq) return;
+              if (peer.disconnected && !peer.destroyed) {
+                try {
+                  peer.reconnect();
+                  return;
+                } catch {
+                  // fall through to retry connect
+                }
+              }
+              connectToHost();
+            }, 1000 * signalingRetries);
+          }
+          return;
+        }
+      }
+
       failJoin(
-        notFound
-          ? `Lobby "${cleanCode}" wasn't found. Check the code and ask the host to keep their tab open.`
-          : 'Could not connect to peer-to-peer signaling. Try again in a moment.',
-        notFound ? 'ROOM_NOT_FOUND' : undefined
+        'Could not connect to peer-to-peer signaling. Check your network and try again in a moment.'
       );
     });
   }
@@ -1467,6 +1798,7 @@ export class BarrierP2PClient {
   }
 
   public leaveRoom() {
+    this.intentionalLeave = true;
     if (this.isHostMode && this.hostRoom) {
       const room = this.hostRoom;
       const survivingGuests = room.state.players
