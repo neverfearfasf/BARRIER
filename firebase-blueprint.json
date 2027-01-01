@@ -1,0 +1,241 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Room",
+      "description": "A BARRIER multiplayer lobby and live match state synchronized in real time via Firestore.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 10,
+          "pattern": "^[A-Z0-9]+$",
+          "description": "Uppercase alphanumeric room code matching the document ID."
+        },
+        "roomName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Display name of the lobby."
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the current room host."
+        },
+        "hasPasscode": {
+          "type": "boolean",
+          "description": "Whether joining requires a passcode."
+        },
+        "passcodeHash": {
+          "type": "string",
+          "description": "Optional salted SHA-256 hash of the room passcode."
+        },
+        "passcodeSalt": {
+          "type": "string",
+          "description": "Optional random hex salt used to hash the room passcode."
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Bounded list (max 4) of Firebase Auth UIDs currently seated in the room."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["1v1", "1v1v1v1", "teams"],
+          "description": "Selected match mode."
+        },
+        "boardSize": {
+          "type": "number",
+          "enum": [9, 11],
+          "description": "Grid size (9 for 1v1, 11 for 4-player modes)."
+        },
+        "wallsEach": {
+          "type": "number",
+          "description": "Configured barrier limit per player (3 to 15)."
+        },
+        "phase": {
+          "type": "string",
+          "enum": ["lobby", "playing", "finished"],
+          "description": "Current lifecycle phase of the room."
+        },
+        "turnTimerSec": {
+          "type": "number",
+          "enum": [0, 30, 60],
+          "description": "Optional per-turn timer in seconds (0 disables)."
+        },
+        "turnDeadline": {
+          "type": "number",
+          "description": "Optional epoch millisecond deadline for the current turn."
+        },
+        "players": {
+          "type": "array",
+          "description": "Bounded list (max 4) of player seat state objects."
+        },
+        "walls": {
+          "type": "array",
+          "description": "Bounded list (max 60) of placed barrier segments."
+        },
+        "activeSeat": {
+          "type": "number",
+          "description": "Seat index whose turn it currently is (0 to 3)."
+        },
+        "turnNumber": {
+          "type": "number",
+          "description": "Monotonically increasing turn counter within a round."
+        },
+        "winnerSeat": {
+          "type": "number",
+          "description": "Winning seat index when phase is finished."
+        },
+        "winnerTeam": {
+          "type": "string",
+          "enum": ["ember", "tide"],
+          "description": "Winning team ID in 2v2 Teams mode."
+        },
+        "winReason": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional human-readable win explanation."
+        },
+        "seriesTarget": {
+          "type": "number",
+          "enum": [1, 2],
+          "description": "Rounds needed to win the series (1 = Single Match, 2 = Best of 3)."
+        },
+        "roundNumber": {
+          "type": "number",
+          "description": "Current round number within the series."
+        },
+        "seriesWins": {
+          "type": "object",
+          "description": "Map of seat or team keys to round win counts."
+        },
+        "seriesComplete": {
+          "type": "boolean",
+          "description": "True when a player or team has reached seriesTarget."
+        },
+        "migrationEpoch": {
+          "type": "number",
+          "description": "Incrementing counter tracking host handoffs."
+        },
+        "lastAction": {
+          "type": "object",
+          "description": "Most recent move/wall/timeout action for sound and visual highlights."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the room was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest room update."
+        }
+      },
+      "required": [
+        "roomCode",
+        "roomName",
+        "hostUid",
+        "hasPasscode",
+        "passcodeHash",
+        "passcodeSalt",
+        "memberUids",
+        "mode",
+        "boardSize",
+        "wallsEach",
+        "phase",
+        "turnTimerSec",
+        "turnDeadline",
+        "players",
+        "walls",
+        "activeSeat",
+        "turnNumber",
+        "winnerSeat",
+        "winnerTeam",
+        "winReason",
+        "seriesTarget",
+        "roundNumber",
+        "seriesWins",
+        "seriesComplete",
+        "migrationEpoch",
+        "lastAction",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "A chat or system event message inside a BARRIER room.",
+      "type": "object",
+      "properties": {
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the authenticated writer."
+        },
+        "senderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Player ID or 'system' for automated game notices."
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Display name at the time the message was sent."
+        },
+        "color": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16,
+          "description": "Hex color associated with the sender."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 220,
+          "description": "Sanitized message text."
+        },
+        "isSystem": {
+          "type": "boolean",
+          "description": "True for automated lobby/match event messages."
+        },
+        "timestamp": {
+          "type": "number",
+          "description": "Client epoch millisecond timestamp for display ordering."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the message was created."
+        }
+      },
+      "required": [
+        "authorUid",
+        "senderId",
+        "senderName",
+        "color",
+        "text",
+        "isSystem",
+        "timestamp",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/Room" },
+      "description": "Multiplayer room state documents addressed directly by room code (no collection listing)."
+    },
+    "/rooms/{roomCode}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Room chat and system notice history, strictly gated to current room members."
+    }
+  }
+}

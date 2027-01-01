@@ -1,0 +1,289 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() >= 4 && code.size() <= 10 && code.matches('^[A-Z0-9]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isNullableString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isNullableNumber(val) {
+      return val == null || (val is number);
+    }
+
+    function isNullableMap(val, maxKeys) {
+      return val == null || (val is map && val.keys().size() <= maxKeys);
+    }
+
+    function isValidRoomShape(data) {
+      return data.keys().hasAll([
+          'roomCode',
+          'roomName',
+          'hostUid',
+          'hasPasscode',
+          'passcodeHash',
+          'passcodeSalt',
+          'memberUids',
+          'mode',
+          'boardSize',
+          'wallsEach',
+          'phase',
+          'turnTimerSec',
+          'turnDeadline',
+          'players',
+          'walls',
+          'activeSeat',
+          'turnNumber',
+          'winnerSeat',
+          'winnerTeam',
+          'winReason',
+          'seriesTarget',
+          'roundNumber',
+          'seriesWins',
+          'seriesComplete',
+          'migrationEpoch',
+          'lastAction',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode',
+          'roomName',
+          'hostUid',
+          'hasPasscode',
+          'passcodeHash',
+          'passcodeSalt',
+          'memberUids',
+          'mode',
+          'boardSize',
+          'wallsEach',
+          'phase',
+          'turnTimerSec',
+          'turnDeadline',
+          'players',
+          'walls',
+          'activeSeat',
+          'turnNumber',
+          'winnerSeat',
+          'winnerTeam',
+          'winReason',
+          'seriesTarget',
+          'roundNumber',
+          'seriesWins',
+          'seriesComplete',
+          'migrationEpoch',
+          'lastAction',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidRoomCode(data.roomCode)
+        && data.roomName is string && data.roomName.size() >= 1 && data.roomName.size() <= 32
+        && isValidId(data.hostUid)
+        && data.hasPasscode is bool
+        && isNullableString(data.passcodeHash, 128)
+        && isNullableString(data.passcodeSalt, 64)
+        && data.memberUids is list && data.memberUids.size() <= 4
+        && (data.memberUids.size() == 0 || data.memberUids[0] is string)
+        && data.mode in ['1v1', '1v1v1v1', 'teams']
+        && data.boardSize in [9, 11]
+        && data.wallsEach is number && data.wallsEach >= 3 && data.wallsEach <= 15
+        && data.phase in ['lobby', 'playing', 'finished']
+        && data.turnTimerSec in [0, 30, 60]
+        && isNullableNumber(data.turnDeadline)
+        && data.players is list && data.players.size() <= 4
+        && (data.players.size() == 0 || data.players[0] is map)
+        && data.walls is list && data.walls.size() <= 60
+        && (data.walls.size() == 0 || data.walls[0] is map)
+        && data.activeSeat is number && data.activeSeat >= 0 && data.activeSeat <= 3
+        && data.turnNumber is number && data.turnNumber >= 1 && data.turnNumber <= 5000
+        && isNullableNumber(data.winnerSeat)
+        && (data.winnerTeam == null || data.winnerTeam in ['ember', 'tide'])
+        && isNullableString(data.winReason, 120)
+        && data.seriesTarget in [1, 2]
+        && data.roundNumber is number && data.roundNumber >= 1 && data.roundNumber <= 100
+        && data.seriesWins is map && data.seriesWins.keys().size() <= 6
+        && data.seriesComplete is bool
+        && data.migrationEpoch is number && data.migrationEpoch >= 0 && data.migrationEpoch <= 1000
+        && isNullableMap(data.lastAction, 12)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessageShape(data) {
+      return data.keys().hasAll([
+          'authorUid',
+          'senderId',
+          'senderName',
+          'color',
+          'text',
+          'isSystem',
+          'timestamp',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'authorUid',
+          'senderId',
+          'senderName',
+          'color',
+          'text',
+          'isSystem',
+          'timestamp',
+          'createdAt'
+        ])
+        && isValidId(data.authorUid)
+        && data.authorUid == request.auth.uid
+        && data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 32
+        && data.color is string && data.color.size() >= 4 && data.color.size() <= 16
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 220
+        && data.isSystem is bool
+        && data.timestamp is number
+        && data.createdAt is timestamp
+        && data.createdAt == request.time;
+    }
+
+    function isRoomMember(roomCode) {
+      return isVerified()
+        && isValidRoomCode(roomCode)
+        && exists(/databases/$(database)/documents/rooms/$(roomCode))
+        && request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids;
+    }
+
+    match /rooms/{roomCode} {
+      // Exact room-code lookup only; listing/scraping rooms is strictly forbidden.
+      allow get: if isVerified() && isValidRoomCode(roomCode);
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidRoomCode(roomCode)
+        && isValidRoomShape(incoming())
+        && incoming().roomCode == roomCode
+        && incoming().hostUid == request.auth.uid
+        && incoming().memberUids.size() == 1
+        && incoming().memberUids[0] == request.auth.uid
+        && incoming().players.size() == 1
+        && incoming().phase == 'lobby'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidRoomCode(roomCode)
+        && isValidRoomShape(incoming())
+        && incoming().roomCode == existing().roomCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Host full management (settings, bots, kick, swap, start, next round, rematch, gameplay, handoff)
+          (
+            request.auth.uid == existing().hostUid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'hostUid',
+              'memberUids',
+              'mode',
+              'boardSize',
+              'wallsEach',
+              'phase',
+              'turnTimerSec',
+              'turnDeadline',
+              'players',
+              'walls',
+              'activeSeat',
+              'turnNumber',
+              'winnerSeat',
+              'winnerTeam',
+              'winReason',
+              'seriesTarget',
+              'roundNumber',
+              'seriesWins',
+              'seriesComplete',
+              'migrationEpoch',
+              'lastAction',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action 2: Non-member joining an open lobby
+          (
+            !(request.auth.uid in existing().memberUids)
+            && existing().phase == 'lobby'
+            && existing().memberUids.size() < 4
+            && incoming().phase == 'lobby'
+            && incoming().hostUid == existing().hostUid
+            && request.auth.uid in incoming().memberUids
+            && incoming().memberUids.size() == existing().memberUids.size() + 1
+            && incoming().memberUids.hasAll(existing().memberUids)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'memberUids',
+              'players',
+              'updatedAt'
+            ])
+          )
+          ||
+          // Action 3: Seated member reconnecting, renaming, leaving, or playing their turn / bot fallback
+          (
+            request.auth.uid in existing().memberUids
+            && incoming().hostUid == existing().hostUid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'memberUids',
+              'players',
+              'walls',
+              'activeSeat',
+              'turnNumber',
+              'phase',
+              'turnDeadline',
+              'winnerSeat',
+              'winnerTeam',
+              'winReason',
+              'seriesWins',
+              'seriesComplete',
+              'lastAction',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerified()
+        && isValidRoomCode(roomCode)
+        && request.auth.uid == existing().hostUid;
+
+      match /messages/{messageId} {
+        allow get: if isValidId(messageId) && isRoomMember(roomCode);
+        allow list: if isRoomMember(roomCode);
+
+        allow create: if isValidId(messageId)
+          && isRoomMember(roomCode)
+          && isValidMessageShape(incoming());
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}

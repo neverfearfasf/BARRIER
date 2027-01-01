@@ -51,6 +51,7 @@ export default function App() {
   const [muted, setMuted] = useState(() => soundEngine.isMuted());
   const [themeId, setThemeId] = useState<BoardThemeId>(() => loadSavedTheme());
   const [toast, setToast] = useState<{ text: string; kind: 'info' | 'error' } | null>(null);
+  const [authUser, setAuthUser] = useState<{ uid: string; displayName: string | null } | null>(null);
 
   const [joinPromptCode, setJoinPromptCode] = useState<string | null>(null);
   const [joinPromptNeedsPasscode, setJoinPromptNeedsPasscode] = useState(false);
@@ -60,6 +61,29 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
 
   myPlayerIdRef.current = myPlayerId;
+
+  useEffect(() => {
+    const unsub = p2pClient.onAuthChange((user) => {
+      if (user) {
+        setAuthUser({ uid: user.uid, displayName: user.displayName });
+        setPlayerName((curr) => {
+          if (curr.trim()) return curr;
+          const first = (user.displayName || '').trim().split(/\s+/)[0]?.slice(0, 20) || '';
+          if (first) {
+            try {
+              localStorage.setItem(NAME_STORAGE_KEY, first);
+            } catch {
+              // ignore
+            }
+          }
+          return first || curr;
+        });
+      } else {
+        setAuthUser(null);
+      }
+    });
+    return unsub;
+  }, []);
 
   const showToast = useCallback((text: string, kind: 'info' | 'error' = 'info') => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
@@ -264,7 +288,7 @@ export default function App() {
 
   const handleJoinRoom = (roomCode: string, passcode: string) => {
     setJoinError(null);
-    p2pClient.joinRoom({
+    void p2pClient.joinRoom({
       roomCode,
       playerName: effectiveName,
       passcode,
@@ -417,6 +441,9 @@ export default function App() {
         <HomeHub
           p2pStatus={p2pStatus}
           playerName={playerName}
+          signedInName={authUser?.displayName ?? null}
+          onSignIn={() => void p2pClient.signInWithGoogle()}
+          onSignOut={() => void p2pClient.signOut()}
           theme={BOARD_THEMES[themeId]}
           onCycleTheme={handleCycleTheme}
           onChangePlayerName={handleNameChange}

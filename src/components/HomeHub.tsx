@@ -24,6 +24,9 @@ import { NeverfearLogo } from './BrandMark';
 interface HomeHubProps {
   p2pStatus: 'idle' | 'connecting' | 'connected' | 'error';
   playerName: string;
+  signedInName?: string | null;
+  onSignIn?: () => void;
+  onSignOut?: () => void;
   theme?: BoardTheme;
   onCycleTheme?: () => void;
   onChangePlayerName: (name: string) => void;
@@ -117,6 +120,9 @@ function HeroMiniBoard() {
 export function HomeHub({
   p2pStatus,
   playerName,
+  signedInName,
+  onSignIn,
+  onSignOut,
   theme,
   onCycleTheme,
   onChangePlayerName,
@@ -231,6 +237,16 @@ export function HomeHub({
                 style={{ backgroundColor: theme.swatch }}
                 aria-hidden="true"
               />
+            </button>
+          )}
+          {onSignIn && onSignOut && (
+            <button
+              type="button"
+              onClick={signedInName ? onSignOut : onSignIn}
+              title={signedInName ? `Signed in as ${signedInName} (click to sign out)` : 'Sign in with Google for online play'}
+              className="hidden sm:flex px-3.5 py-2.5 rounded-xl bg-[#1A1D25] hover:bg-[#242834] text-[#CBD2DF] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {signedInName ? 'Sign out' : 'Sign in'}
             </button>
           )}
           <button
