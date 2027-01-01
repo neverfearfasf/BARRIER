@@ -93,7 +93,7 @@ export default function App() {
     if (act && act.timestamp !== prev?.lastAction?.timestamp) {
       if (act.type === 'wall') {
         soundEngine.playWall();
-      } else if (act.type === 'move' && act.from && act.to) {
+      } else if ((act.type === 'move' || act.type === 'timeout') && act.from && act.to) {
         const isJump = Math.abs(act.to.r - act.from.r) + Math.abs(act.to.c - act.from.c) > 1;
         soundEngine.playMove(isJump);
       }
@@ -177,11 +177,13 @@ export default function App() {
           if (ev.roomCode) setJoinPromptCode(ev.roomCode);
           setJoinPromptNeedsPasscode(true);
           setJoinError(ev.message);
+          setP2pStatus('idle');
           soundEngine.playInvalid();
           return;
         }
         if (ev.code === 'ROOM_NOT_FOUND' || ev.code === 'ROOM_FULL' || ev.code === 'GAME_STARTED') {
           setJoinError(ev.message);
+          setP2pStatus('idle');
         }
         showToast(ev.message, 'error');
         soundEngine.playInvalid();
@@ -200,6 +202,7 @@ export default function App() {
     return () => {
       unsub();
       if (localBotTimerRef.current) window.clearTimeout(localBotTimerRef.current);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     };
   }, [playFeedbackForState, showToast]);
 
@@ -246,6 +249,7 @@ export default function App() {
     passcode: string;
     turnTimerSec: TurnTimerOption;
     seriesTarget: SeriesTarget;
+    wallsEach: number;
   }) => {
     void p2pClient.createRoom({
       playerName: effectiveName,
@@ -254,6 +258,7 @@ export default function App() {
       passcode: opts.passcode,
       turnTimerSec: opts.turnTimerSec,
       seriesTarget: opts.seriesTarget,
+      wallsEach: opts.wallsEach,
     });
   };
 
@@ -266,12 +271,12 @@ export default function App() {
     });
   };
 
-  const handlePlayLocalBot = (mode: GameMode, seriesTarget: SeriesTarget = 1) => {
+  const handlePlayLocalBot = (mode: GameMode, seriesTarget: SeriesTarget = 1, wallsEach?: number) => {
     if (localBotTimerRef.current) {
       window.clearTimeout(localBotTimerRef.current);
       localBotTimerRef.current = null;
     }
-    const localGame = createInitialLocalGame(mode, effectiveName, 0, seriesTarget);
+    const localGame = createInitialLocalGame(mode, effectiveName, 0, seriesTarget, wallsEach);
     setGame(localGame);
     setMyPlayerId('local-human');
     setChat([]);
@@ -320,7 +325,7 @@ export default function App() {
     if (sessionMode === 'online') {
       p2pClient.sendAction('game:restart');
     } else {
-      handlePlayLocalBot(game.mode, game.seriesTarget ?? 1);
+      handlePlayLocalBot(game.mode, game.seriesTarget ?? 1, game.wallsEach);
     }
   };
 
@@ -366,11 +371,19 @@ export default function App() {
           game={game}
           myPlayerId={myPlayerId}
           chat={chat}
+          theme={BOARD_THEMES[themeId]}
+          onCycleTheme={handleCycleTheme}
           onLeave={handleExit}
           onChangeMode={(mode) => p2pClient.sendAction('lobby:mode', { mode })}
           onChangeTimer={(turnTimerSec) => p2pClient.sendAction('lobby:timer', { turnTimerSec })}
           onChangeSeries={(seriesTarget) => p2pClient.sendAction('lobby:series', { seriesTarget })}
+          onChangeWalls={(wallsEach) => p2pClient.sendAction('lobby:walls', { wallsEach })}
+          onRename={(name) => {
+            handleNameChange(name);
+            p2pClient.sendAction('lobby:rename', { name });
+          }}
           onAddBot={() => p2pClient.sendAction('lobby:add_bot')}
+          onFillBots={() => p2pClient.sendAction('lobby:fill_bots')}
           onRemovePlayer={(targetId) => p2pClient.sendAction('lobby:remove_player', { targetId })}
           onSwapSeats={(seatA, seatB) => p2pClient.sendAction('lobby:swap_seat', { seatA, seatB })}
           onStartGame={() => p2pClient.sendAction('lobby:start')}

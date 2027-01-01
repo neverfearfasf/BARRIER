@@ -28,6 +28,7 @@ interface PlayerHudBarProps {
   seriesWinsCount?: number;
   seriesTarget?: number;
   hudBg?: string;
+  wallsEach?: number;
 }
 
 export function PlayerHudBar({
@@ -47,8 +48,9 @@ export function PlayerHudBar({
   seriesWinsCount = 0,
   seriesTarget = 1,
   hudBg = '#1A1D25',
+  wallsEach,
 }: PlayerHudBarProps) {
-  const maxWalls = MODE_INFO[mode].wallsEach;
+  const maxWalls = Math.max(wallsEach ?? MODE_INFO[mode].wallsEach, player.wallsLeft);
   const resolvedBoardSize = boardSize ?? getBoardSize(mode);
   const dist = getShortestPathDistance(player.pos, player.goalEdge, walls, resolvedBoardSize);
   const [remainingSec, setRemainingSec] = useState<number | null>(null);

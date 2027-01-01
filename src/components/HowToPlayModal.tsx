@@ -125,15 +125,15 @@ export function HowToPlayModal({ open, onClose }: HowToPlayModalProps) {
         <div className="space-y-3 border-t border-white/8 pt-5 mb-6 text-xs text-[#A5AEBF]">
           <div className="flex items-start justify-between gap-4">
             <span className="font-semibold text-[#F1F3F7] shrink-0 w-28">1v1 Duel</span>
-            <span>9×9 grid · 2 players · 10 barriers each. Race straight to the opposite tinted row to win.</span>
+            <span>9×9 grid · 2 players · default 10 barriers (adjustable 3–15). Race to the opposite tinted row.</span>
           </div>
           <div className="flex items-start justify-between gap-4">
             <span className="font-semibold text-[#F1F3F7] shrink-0 w-28">1v1v1v1 FFA</span>
-            <span>Spacious 11×11 grid · 4 players · 6 barriers each. Perfectly balanced 10-step start for every player.</span>
+            <span>Spacious 11×11 grid · 4 players · default 6 barriers (adjustable 3–15). Balanced 10-step start.</span>
           </div>
           <div className="flex items-start justify-between gap-4">
             <span className="font-semibold text-[#F1F3F7] shrink-0 w-28">2v2 Teams</span>
-            <span>Spacious 11×11 grid · Team Ember (South & North) vs Team Tide (West & East). First teammate across wins.</span>
+            <span>Spacious 11×11 grid · Team Ember vs Team Tide · default 6 barriers (adjustable 3–15).</span>
           </div>
           <div className="flex items-start justify-between gap-4">
             <span className="font-semibold text-[#F1F3F7] shrink-0 w-28">Controls</span>

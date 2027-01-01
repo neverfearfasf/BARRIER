@@ -7,33 +7,44 @@ import {
   Crown,
   Lock,
   LogOut,
+  Palette,
   Play,
   Plus,
   Send,
   Share2,
   Trash2,
+  UserPen,
+  WifiOff,
 } from 'lucide-react';
 import {
   ChatMessage,
   GameMode,
   GameSnapshot,
   getSeatConfigs,
+  MAX_WALLS_EACH,
+  MIN_WALLS_EACH,
   MODE_INFO,
   SeriesTarget,
   TEAM_META,
   TurnTimerOption,
 } from '../../shared/gameEngine';
+import { BoardTheme } from '../lib/themes';
 import { NeverfearLogo, TeamBadgeIcon } from './BrandMark';
 
 interface LobbyRoomProps {
   game: GameSnapshot;
   myPlayerId: string;
   chat: ChatMessage[];
+  theme?: BoardTheme;
+  onCycleTheme?: () => void;
   onLeave: () => void;
   onChangeMode: (mode: GameMode) => void;
   onChangeTimer: (sec: TurnTimerOption) => void;
   onChangeSeries: (target: SeriesTarget) => void;
+  onChangeWalls: (wallsEach: number) => void;
+  onRename: (name: string) => void;
   onAddBot: () => void;
+  onFillBots: () => void;
   onRemovePlayer: (playerId: string) => void;
   onSwapSeats: (seatA: number, seatB: number) => void;
   onStartGame: () => void;
@@ -44,11 +55,16 @@ export function LobbyRoom({
   game,
   myPlayerId,
   chat,
+  theme,
+  onCycleTheme,
   onLeave,
   onChangeMode,
   onChangeTimer,
   onChangeSeries,
+  onChangeWalls,
+  onRename,
   onAddBot,
+  onFillBots,
   onRemovePlayer,
   onSwapSeats,
   onStartGame,
@@ -58,14 +74,36 @@ export function LobbyRoom({
   const [copiedLink, setCopiedLink] = useState(false);
   const [swapSelected, setSwapSelected] = useState<number | null>(null);
   const [chatInput, setChatInput] = useState('');
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState('');
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const me = game.players.find((p) => p.id === myPlayerId);
   const isHost = Boolean(me?.isHost);
   const seats = getSeatConfigs(game.mode);
   const maxPlayers = MODE_INFO[game.mode].maxPlayers;
+  const currentWalls = game.wallsEach ?? MODE_INFO[game.mode].wallsEach;
   const openSlots = maxPlayers - game.players.length;
   const canStart = isHost && game.players.length === maxPlayers;
+
+  useEffect(() => {
+    if (!editingName && me) {
+      setNameDraft(me.name);
+    }
+  }, [me?.name, editingName]);
+
+  const submitName = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = nameDraft.trim().slice(0, 20);
+    if (cleaned && cleaned !== me?.name) {
+      onRename(cleaned);
+    }
+    setEditingName(false);
+  };
+
+  useEffect(() => {
+    setSwapSelected(null);
+  }, [game.mode, game.players.length]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -153,6 +191,9 @@ export function LobbyRoom({
                 </span>
                 {player?.isHost && <Crown className="w-3.5 h-3.5 text-[#F5A623] shrink-0" aria-label="Host" />}
                 {player?.isBot && <Bot className="w-3.5 h-3.5 text-[#8A92A6] shrink-0" aria-label="Bot" />}
+                {player && !player.isBot && !player.connected && (
+                  <WifiOff className="w-3.5 h-3.5 text-[#FF7875] shrink-0" aria-label="Disconnected" />
+                )}
                 {teamId && <TeamBadgeIcon team={teamId} color={cfg.palette.hex} size={13} />}
               </div>
               <p className="text-xs text-[#8A92A6] tabular-nums">
@@ -203,18 +244,75 @@ export function LobbyRoom({
   };
 
   return (
-    <div className="min-h-screen bg-studio-canvas flex flex-col">
+    <div
+      className={`min-h-screen flex flex-col transition-colors duration-300 ${
+        theme ? '' : 'bg-studio-canvas'
+      }`}
+      style={theme?.canvasStyle}
+    >
       {/* Clean top bar */}
-      <header className="w-full max-w-6xl mx-auto px-5 py-5 flex items-center justify-between gap-6">
+      <header className="w-full max-w-6xl mx-auto px-4 sm:px-5 py-4 sm:py-5 flex items-center justify-between gap-3 sm:gap-6">
         <NeverfearLogo size="md" />
-        <button
-          type="button"
-          onClick={onLeave}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#1A1D25] hover:bg-[#242834] text-sm font-medium text-[#CBD2DF] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-        >
-          <LogOut className="w-4 h-4" />
-          Leave Lobby
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {theme && onCycleTheme && (
+            <button
+              type="button"
+              onClick={onCycleTheme}
+              title={`Theme: ${theme.label} (click to switch)`}
+              aria-label={`Switch board theme (current: ${theme.label})`}
+              className="relative w-9 h-9 rounded-xl bg-[#1A1D25] hover:bg-[#242834] text-[#CBD2DF] flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Palette className="w-4 h-4" />
+              <span
+                className="absolute bottom-1 right-1 w-2 h-2 rounded-full ring-1 ring-[#1A1D25]"
+                style={{ backgroundColor: theme.swatch }}
+                aria-hidden="true"
+              />
+            </button>
+          )}
+          {me && (
+            editingName ? (
+              <form onSubmit={submitName} className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={nameDraft}
+                  onChange={(e) => setNameDraft(e.target.value)}
+                  maxLength={20}
+                  autoFocus
+                  aria-label="Your display name"
+                  className="w-32 sm:w-40 px-3 py-1.5 rounded-xl bg-[#111318] text-xs font-medium text-[#F8FAFC] ring-1 ring-[#1CC8F2]/60 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="px-2.5 py-1.5 rounded-xl bg-[#1CC8F2] text-[#0E1117] text-xs font-bold cursor-pointer"
+                >
+                  Save
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setNameDraft(me.name);
+                  setEditingName(true);
+                }}
+                title="Change your display name"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#1A1D25] hover:bg-[#242834] text-xs font-semibold text-[#E2E6EE] transition-colors cursor-pointer max-w-[150px]"
+              >
+                <UserPen className="w-3.5 h-3.5 text-[#1CC8F2] shrink-0" />
+                <span className="truncate">{me.name}</span>
+              </button>
+            )
+          )}
+          <button
+            type="button"
+            onClick={onLeave}
+            className="inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-2 rounded-xl bg-[#1A1D25] hover:bg-[#242834] text-xs sm:text-sm font-medium text-[#CBD2DF] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <LogOut className="w-4 h-4" />
+            <span className="hidden sm:inline">Leave</span>
+          </button>
+        </div>
       </header>
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-5 pb-10">
@@ -271,32 +369,56 @@ export function LobbyRoom({
               </div>
             </div>
 
-            {/* Mode & Timer selectors */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-5 border-b border-white/8">
+            {/* Mode, Barrier Limit Slider, Timer & Format */}
+            <div className="grid sm:grid-cols-2 gap-4 py-5 border-b border-white/8">
               <div>
-                <p className="text-xs text-[#8E96A8] mb-2">Game Mode</p>
-                <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#111318]">
+                <p className="text-xs text-[#8E96A8] mb-2">
+                  Game Mode <span className="text-[#6E768A]">({maxPlayers} players max)</span>
+                </p>
+                <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#111318]">
                   {(['1v1', '1v1v1v1', 'teams'] as GameMode[]).map((m) => (
                     <button
                       key={m}
                       type="button"
                       disabled={!isHost}
                       onClick={() => onChangeMode(m)}
-                      className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                      className={`px-2 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
                         game.mode === m
                           ? 'bg-[#282C38] text-[#F8FAFC] shadow-sm'
                           : 'text-[#8E96A8] hover:text-[#E2E6EE]'
                       } ${isHost ? 'cursor-pointer' : 'cursor-default opacity-80'}`}
                     >
-                      {m === '1v1' ? '1v1 Duel' : m === '1v1v1v1' ? '1v1v1v1' : '2v2 Teams'}
+                      {m === '1v1' ? '1v1 (2P)' : m === '1v1v1v1' ? 'FFA (4P)' : '2v2 (4P)'}
                     </button>
                   ))}
                 </div>
               </div>
 
               <div>
+                <div className="flex items-center justify-between text-xs mb-2">
+                  <span className="text-[#8E96A8]">Barriers per Player</span>
+                  <span className="font-mono font-bold text-[#F8FAFC] tabular-nums">{currentWalls}</span>
+                </div>
+                <div className="h-[42px] px-3.5 rounded-xl bg-[#111318] flex items-center gap-3">
+                  <span className="text-[11px] text-[#6E768A] tabular-nums">{MIN_WALLS_EACH}</span>
+                  <input
+                    type="range"
+                    min={MIN_WALLS_EACH}
+                    max={MAX_WALLS_EACH}
+                    step={1}
+                    value={currentWalls}
+                    disabled={!isHost}
+                    onChange={(e) => onChangeWalls(Number(e.target.value))}
+                    aria-label="Barriers per player"
+                    className={`flex-1 accent-[#FF5E5B] ${isHost ? 'cursor-pointer' : 'opacity-60 cursor-default'}`}
+                  />
+                  <span className="text-[11px] text-[#6E768A] tabular-nums">{MAX_WALLS_EACH}</span>
+                </div>
+              </div>
+
+              <div>
                 <p className="text-xs text-[#8E96A8] mb-2">Turn Timer</p>
-                <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#111318]">
+                <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#111318]">
                   {([0, 30, 60] as TurnTimerOption[]).map((sec) => (
                     <button
                       key={sec}
@@ -317,7 +439,7 @@ export function LobbyRoom({
 
               <div>
                 <p className="text-xs text-[#8E96A8] mb-2">Format</p>
-                <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#111318]">
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#111318]">
                   {([1, 2] as SeriesTarget[]).map((target) => (
                     <button
                       key={target}
@@ -392,11 +514,11 @@ export function LobbyRoom({
                 {isHost && openSlots > 0 && (
                   <button
                     type="button"
-                    onClick={onAddBot}
+                    onClick={openSlots > 1 ? onFillBots : onAddBot}
                     className="px-4 py-2.5 rounded-xl bg-[#222632] hover:bg-[#2B3040] text-sm font-semibold text-[#E2E6EE] transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-2"
                   >
                     <Bot className="w-4 h-4" />
-                    Fill with Bot
+                    {openSlots > 1 ? `Fill ${openSlots} Bots` : 'Fill with Bot'}
                   </button>
                 )}
 

@@ -1,5 +1,7 @@
 export const DEFAULT_BOARD_SIZE = 9;
 export const FOUR_PLAYER_BOARD_SIZE = 11;
+export const MIN_WALLS_EACH = 3;
+export const MAX_WALLS_EACH = 15;
 
 export type GameMode = '1v1' | '1v1v1v1' | 'teams';
 export type WallOrientation = 'h' | 'v';
@@ -15,6 +17,13 @@ export function getBoardSize(mode: GameMode): number {
 
 export function getMaxWallIndex(boardSize: number): number {
   return boardSize - 2;
+}
+
+export function clampWallsEach(val: unknown, mode: GameMode): number {
+  const fallback = MODE_INFO[mode].wallsEach;
+  const n = typeof val === 'number' ? Math.round(val) : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(MIN_WALLS_EACH, Math.min(MAX_WALLS_EACH, Math.round(n)));
 }
 
 export interface CellPos {
@@ -87,6 +96,7 @@ export interface GameSnapshot {
   hasPasscode: boolean;
   mode: GameMode;
   boardSize?: number; // 9 for 1v1, 11 for 4-player modes
+  wallsEach?: number; // configurable barrier limit per player (3..15)
   phase: RoomPhase;
   turnTimerSec: TurnTimerOption;
   turnDeadline: number | null;
@@ -343,8 +353,17 @@ export function getSeatConfigs(mode: GameMode): SeatConfig[] {
 
 export function createPlayerStateFromSeat(
   seat: SeatConfig,
-  opts: { id: string; name: string; isBot: boolean; isHost: boolean; connected: boolean; mode: GameMode }
+  opts: {
+    id: string;
+    name: string;
+    isBot: boolean;
+    isHost: boolean;
+    connected: boolean;
+    mode: GameMode;
+    wallsEach?: number;
+  }
 ): PlayerState {
+  const wallsCount = opts.wallsEach !== undefined ? clampWallsEach(opts.wallsEach, opts.mode) : MODE_INFO[opts.mode].wallsEach;
   return {
     seatIndex: seat.seatIndex,
     id: opts.id,
@@ -354,7 +373,7 @@ export function createPlayerStateFromSeat(
     connected: opts.connected,
     team: opts.mode === 'teams' ? seat.defaultTeam ?? null : null,
     pos: { ...seat.start },
-    wallsLeft: MODE_INFO[opts.mode].wallsEach,
+    wallsLeft: wallsCount,
     goalEdge: seat.goalEdge,
     color: seat.palette.hex,
     dimBg: seat.palette.dimBg,
@@ -924,6 +943,12 @@ export function chooseBotAction(state: GameSnapshot, seatIndex: number): GameAct
         const next = getShortestPathDistance(a.pos, a.goalEdge, testWalls, boardSize);
         if (next > prev) allyPenalty += (next - prev) * 1.4;
       }
+      if (state.mode !== 'teams') {
+        const nextMyDist = getShortestPathDistance(me.pos, me.goalEdge, testWalls, boardSize);
+        if (nextMyDist > myCurrentDist) {
+          allyPenalty += (nextMyDist - myCurrentDist) * 1.3;
+        }
+      }
 
       const netGain = leaderDelta * 1.6 + (oppDeltaSum - leaderDelta) * 0.7 - allyPenalty;
       const noise = Math.random() * 0.18;
@@ -968,6 +993,7 @@ export function recordRoundResignWin(state: GameSnapshot, resigningPlayer: Playe
 
 export function createNextRoundState(state: GameSnapshot, resetSeries = false): GameSnapshot {
   const configs = getSeatConfigs(state.mode);
+  const wallsEach = clampWallsEach(state.wallsEach, state.mode);
   const nextPlayers = state.players
     .map((p) => {
       const seat = configs.find((c) => c.seatIndex === p.seatIndex) ?? configs[0];
@@ -978,6 +1004,7 @@ export function createNextRoundState(state: GameSnapshot, resetSeries = false): 
         isHost: p.isHost,
         connected: p.connected,
         mode: state.mode,
+        wallsEach,
       });
     })
     .sort((a, b) => a.seatIndex - b.seatIndex);
@@ -988,6 +1015,7 @@ export function createNextRoundState(state: GameSnapshot, resetSeries = false): 
   return {
     ...state,
     boardSize: getBoardSize(state.mode),
+    wallsEach,
     players: nextPlayers,
     walls: [],
     activeSeat: nextPlayers[starterIdx]?.seatIndex ?? 0,
@@ -1009,9 +1037,11 @@ export function createInitialLocalGame(
   mode: GameMode,
   humanName: string,
   turnTimerSec: TurnTimerOption = 0,
-  seriesTarget: SeriesTarget = 1
+  seriesTarget: SeriesTarget = 1,
+  wallsEach?: number
 ): GameSnapshot {
   const boardSize = getBoardSize(mode);
+  const resolvedWalls = wallsEach !== undefined ? clampWallsEach(wallsEach, mode) : MODE_INFO[mode].wallsEach;
   const seats = getSeatConfigs(mode);
   const botNames = ['Vex', 'Kira', 'Nova', 'Zed'];
   const players = seats.map((seat, idx) =>
@@ -1022,6 +1052,7 @@ export function createInitialLocalGame(
       isHost: idx === 0,
       connected: true,
       mode,
+      wallsEach: resolvedWalls,
     })
   );
 
@@ -1031,6 +1062,7 @@ export function createInitialLocalGame(
     hasPasscode: false,
     mode,
     boardSize,
+    wallsEach: resolvedWalls,
     phase: 'playing',
     turnTimerSec,
     turnDeadline: turnTimerSec > 0 ? Date.now() + turnTimerSec * 1000 : null,

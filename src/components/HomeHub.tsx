@@ -10,7 +10,14 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { GameMode, MODE_INFO, SeriesTarget, TurnTimerOption } from '../../shared/gameEngine';
+import {
+  GameMode,
+  MAX_WALLS_EACH,
+  MIN_WALLS_EACH,
+  MODE_INFO,
+  SeriesTarget,
+  TurnTimerOption,
+} from '../../shared/gameEngine';
 import { BoardTheme } from '../lib/themes';
 import { NeverfearLogo } from './BrandMark';
 
@@ -26,9 +33,10 @@ interface HomeHubProps {
     passcode: string;
     turnTimerSec: TurnTimerOption;
     seriesTarget: SeriesTarget;
+    wallsEach: number;
   }) => void;
   onJoinRoom: (roomCode: string, passcode: string) => void;
-  onPlayLocalBot: (mode: GameMode, seriesTarget: SeriesTarget) => void;
+  onPlayLocalBot: (mode: GameMode, seriesTarget: SeriesTarget, wallsEach: number) => void;
   onOpenHowToPlay: () => void;
   joinPromptCode: string | null;
   joinPromptNeedsPasscode: boolean;
@@ -125,9 +133,11 @@ export function HomeHub({
   const [showBotModal, setShowBotModal] = useState(false);
   const [showJoinModal, setShowJoinModal] = useState(false);
 
-  const [createMode, setCreateMode] = useState<GameMode>('1v1');
+  const [createMode, setCreateMode] = useState<GameMode>('1v1v1v1');
   const [createSeries, setCreateSeries] = useState<SeriesTarget>(1);
+  const [createWalls, setCreateWalls] = useState<number>(MODE_INFO['1v1v1v1'].wallsEach);
   const [botSeries, setBotSeries] = useState<SeriesTarget>(1);
+  const [botWalls, setBotWalls] = useState<number>(MODE_INFO['1v1'].wallsEach);
   const [roomName, setRoomName] = useState('');
   const [createPasscode, setCreatePasscode] = useState('');
   const [turnTimerSec, setTurnTimerSec] = useState<TurnTimerOption>(0);
@@ -141,6 +151,11 @@ export function HomeHub({
   const activeJoinCode = joinPromptCode ?? (showJoinModal ? manualCode : null);
   const isJoinModalOpen = showJoinModal || Boolean(joinPromptCode);
 
+  const handleSelectCreateMode = (m: GameMode) => {
+    setCreateMode(m);
+    setCreateWalls(MODE_INFO[m].wallsEach);
+  };
+
   const handleCreateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     onCreateRoom({
@@ -149,6 +164,7 @@ export function HomeHub({
       passcode: createPasscode.trim(),
       turnTimerSec,
       seriesTarget: createSeries,
+      wallsEach: createWalls,
     });
     setShowCreateModal(false);
   };
@@ -365,6 +381,11 @@ export function HomeHub({
                   {!isConnecting && <ArrowRight className="w-4 h-4" />}
                 </button>
               </div>
+              {joinError && !isJoinModalOpen && (
+                <p className="text-xs font-medium text-[#FF7875] bg-[#FF5E5B]/10 rounded-xl px-3.5 py-2">
+                  {joinError}
+                </p>
+              )}
             </form>
 
             <div className="rounded-2xl bg-[#161921] p-6 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)] flex flex-col justify-center gap-3 text-xs text-[#9BA3B4]">
@@ -417,24 +438,62 @@ export function HomeHub({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-[#9BA3B4] mb-1.5">Mode</label>
+              <label htmlFor="create-player-name" className="block text-xs font-medium text-[#9BA3B4] mb-1.5">
+                Your Name
+              </label>
+              <input
+                id="create-player-name"
+                type="text"
+                value={playerName}
+                onChange={(e) => onChangePlayerName(e.target.value)}
+                maxLength={20}
+                placeholder="Enter your nickname..."
+                className="w-full px-4 py-2.5 rounded-xl bg-[#111318] text-sm text-[#F8FAFC] placeholder:text-[#636B7E] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08)] focus:outline-none focus:ring-2 focus:ring-[#FF5E5B]/70"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#9BA3B4] mb-1.5">Mode & Players</label>
               <div className="grid grid-cols-3 gap-2">
                 {(['1v1', '1v1v1v1', 'teams'] as GameMode[]).map((m) => (
                   <button
                     key={m}
                     type="button"
-                    onClick={() => setCreateMode(m)}
+                    onClick={() => handleSelectCreateMode(m)}
                     className={`py-2.5 px-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
                       createMode === m
                         ? 'bg-[#FF5E5B] text-white shadow-[0_8px_20px_-8px_rgba(255,94,91,0.8)]'
                         : 'bg-[#111318] text-[#9BA3B4] hover:text-white'
                     }`}
                   >
-                    {m === '1v1' ? '1v1 Duel' : m === '1v1v1v1' ? '1v1v1v1' : '2v2 Teams'}
+                    {m === '1v1' ? '1v1 (2P)' : m === '1v1v1v1' ? 'FFA (4P)' : '2v2 (4P)'}
                   </button>
                 ))}
               </div>
               <p className="text-[11px] text-[#7E879B] mt-2">{MODE_INFO[createMode].summary}</p>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between text-xs mb-1.5">
+                <label htmlFor="create-walls-slider" className="font-medium text-[#9BA3B4]">
+                  Barriers per Player
+                </label>
+                <span className="font-mono font-bold text-[#F8FAFC] tabular-nums">{createWalls}</span>
+              </div>
+              <div className="px-3.5 py-2.5 rounded-xl bg-[#111318] flex items-center gap-3 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]">
+                <span className="text-[11px] text-[#6E768A] tabular-nums">{MIN_WALLS_EACH}</span>
+                <input
+                  id="create-walls-slider"
+                  type="range"
+                  min={MIN_WALLS_EACH}
+                  max={MAX_WALLS_EACH}
+                  step={1}
+                  value={createWalls}
+                  onChange={(e) => setCreateWalls(Number(e.target.value))}
+                  className="flex-1 accent-[#FF5E5B] cursor-pointer"
+                />
+                <span className="text-[11px] text-[#6E768A] tabular-nums">{MAX_WALLS_EACH}</span>
+              </div>
             </div>
 
             <div>
@@ -548,6 +607,21 @@ export function HomeHub({
             </div>
 
             <div>
+              <label htmlFor="join-name-input" className="block text-xs font-medium text-[#9BA3B4] mb-1.5">
+                Your Name
+              </label>
+              <input
+                id="join-name-input"
+                type="text"
+                value={playerName}
+                onChange={(e) => onChangePlayerName(e.target.value)}
+                maxLength={20}
+                placeholder="Enter your nickname..."
+                className="w-full px-4 py-2.5 rounded-xl bg-[#111318] text-sm text-[#F8FAFC] placeholder:text-[#636B7E] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08)] focus:outline-none focus:ring-2 focus:ring-[#1CC8F2]/70"
+              />
+            </div>
+
+            <div>
               <label htmlFor="join-code-input" className="block text-xs font-medium text-[#9BA3B4] mb-1.5">
                 Room Code
               </label>
@@ -641,6 +715,29 @@ export function HomeHub({
               ))}
             </div>
 
+            <div>
+              <div className="flex items-center justify-between text-xs mb-1.5">
+                <label htmlFor="bot-walls-slider" className="font-medium text-[#9BA3B4]">
+                  Barriers per Player
+                </label>
+                <span className="font-mono font-bold text-[#F8FAFC] tabular-nums">{botWalls}</span>
+              </div>
+              <div className="px-3.5 py-2.5 rounded-xl bg-[#111318] flex items-center gap-3 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]">
+                <span className="text-[11px] text-[#6E768A] tabular-nums">{MIN_WALLS_EACH}</span>
+                <input
+                  id="bot-walls-slider"
+                  type="range"
+                  min={MIN_WALLS_EACH}
+                  max={MAX_WALLS_EACH}
+                  step={1}
+                  value={botWalls}
+                  onChange={(e) => setBotWalls(Number(e.target.value))}
+                  className="flex-1 accent-[#F5A623] cursor-pointer"
+                />
+                <span className="text-[11px] text-[#6E768A] tabular-nums">{MAX_WALLS_EACH}</span>
+              </div>
+            </div>
+
             <div className="space-y-2.5">
               {(['1v1', '1v1v1v1', 'teams'] as GameMode[]).map((m) => (
                 <button
@@ -648,7 +745,7 @@ export function HomeHub({
                   type="button"
                   onClick={() => {
                     setShowBotModal(false);
-                    onPlayLocalBot(m, botSeries);
+                    onPlayLocalBot(m, botSeries, botWalls);
                   }}
                   className="w-full text-left p-4 rounded-2xl bg-[#12141A] hover:bg-[#1E222E] transition-colors flex items-center justify-between gap-3 cursor-pointer shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]"
                 >

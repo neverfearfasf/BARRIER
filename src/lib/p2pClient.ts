@@ -3,6 +3,7 @@ import {
   applyGameAction,
   ChatMessage,
   chooseBotAction,
+  clampWallsEach,
   createNextRoundState,
   createPlayerStateFromSeat,
   GameAction,
@@ -23,11 +24,35 @@ const PEER_PREFIX = 'neverfear-barrier-';
 const BOT_NAMES = ['Vex', 'Kira', 'Nova', 'Zed', 'Astra', 'Rune'];
 const MAX_CHAT_HISTORY = 60;
 
+// PeerJS REPLACES its default ICE servers when `config` is passed, so include
+// multi-provider STUN plus Open Relay TURN (ports 80/443 TCP+UDP) for mobile
+// networks and symmetric NATs so 3-4 friends can all connect reliably.
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:global.stun.twilio.com:3478' },
+  {
+    urls: 'turn:openrelay.metered.ca:80',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turn:openrelay.metered.ca:443',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
 ];
+
+const PEER_RTC_CONFIG: RTCConfiguration = {
+  iceServers: ICE_SERVERS,
+  iceCandidatePoolSize: 10,
+};
 
 export type P2PEvent =
   | { type: 'status'; status: 'idle' | 'connecting' | 'connected' | 'error' }
@@ -199,8 +224,25 @@ export class BarrierP2PClient {
 
   private sendConn(conn: DataConnection, payload: Record<string, unknown>) {
     if (conn.open) {
-      conn.send(payload);
+      try {
+        conn.send(payload);
+      } catch {
+        // ignore closed channel write race
+      }
+      return;
     }
+    // Queue message until the DataChannel flips open so host replies never drop
+    let sent = false;
+    const onOpen = () => {
+      if (sent) return;
+      sent = true;
+      try {
+        conn.send(payload);
+      } catch {
+        // ignore
+      }
+    };
+    conn.once('open', onOpen);
   }
 
   private broadcastRoom(room: HostRoomState, payload: Record<string, unknown>) {
@@ -242,6 +284,7 @@ export class BarrierP2PClient {
 
   private rebuildSeatsForMode(room: HostRoomState, mode: GameMode) {
     const configs = getSeatConfigs(mode);
+    const defaultWalls = MODE_INFO[mode].wallsEach;
     const humans = [...room.state.players].filter((p) => !p.isBot).sort((a, b) => a.seatIndex - b.seatIndex);
     const bots = [...room.state.players].filter((p) => p.isBot).sort((a, b) => a.seatIndex - b.seatIndex);
     const kept = [...humans, ...bots].slice(0, configs.length);
@@ -254,6 +297,7 @@ export class BarrierP2PClient {
         isHost: p.id === room.hostPlayerId,
         connected: p.isBot ? true : p.id === room.hostPlayerId || room.conns.has(p.id),
         mode,
+        wallsEach: defaultWalls,
       })
     );
 
@@ -261,6 +305,7 @@ export class BarrierP2PClient {
       ...room.state,
       mode,
       boardSize: getBoardSize(mode),
+      wallsEach: defaultWalls,
       players: nextPlayers,
       walls: [],
       activeSeat: 0,
@@ -454,7 +499,21 @@ export class BarrierP2PClient {
       if (typeof msg.playerId === 'string' && typeof msg.playerToken === 'string') {
         const existing = this.getAuthenticatedPlayer(room, msg.playerId, msg.playerToken);
         if (existing) {
-          existing.connected = true;
+          const prevConn = room.conns.get(existing.id);
+          if (prevConn && prevConn !== conn) {
+            room.connToPlayer.delete(prevConn);
+            try {
+              prevConn.close();
+            } catch {
+              // ignore
+            }
+          }
+          room.state = {
+            ...room.state,
+            players: room.state.players.map((p) =>
+              p.id === existing.id ? { ...p, connected: true } : p
+            ),
+          };
           room.conns.set(existing.id, conn);
           room.connToPlayer.set(conn, existing.id);
           this.sendConn(conn, {
@@ -489,7 +548,13 @@ export class BarrierP2PClient {
 
       const openSeat = this.findFirstOpenSeatIndex(room.state);
       if (openSeat === null) {
-        replyError('This lobby is already full.', 'ROOM_FULL');
+        const max = MODE_INFO[room.state.mode].maxPlayers;
+        replyError(
+          room.state.mode === '1v1'
+            ? `This 1v1 lobby is full (${max}/${max}). Ask the host to switch mode to 1v1v1v1 or 2v2 Teams!`
+            : `This lobby is already full (${max}/${max}).`,
+          'ROOM_FULL'
+        );
         return;
       }
 
@@ -497,6 +562,7 @@ export class BarrierP2PClient {
       const seatCfg = getSeatConfigs(room.state.mode).find((s) => s.seatIndex === openSeat)!;
       const playerId = makeUuid();
       const playerToken = randomBytesHex(20);
+      const wallsEach = clampWallsEach(room.state.wallsEach, room.state.mode);
 
       const newPlayer = createPlayerStateFromSeat(seatCfg, {
         id: playerId,
@@ -505,6 +571,7 @@ export class BarrierP2PClient {
         isHost: false,
         connected: true,
         mode: room.state.mode,
+        wallsEach,
       });
 
       room.tokens.set(playerId, playerToken);
@@ -592,6 +659,33 @@ export class BarrierP2PClient {
       return;
     }
 
+    if (type === 'lobby:rename') {
+      if (room.state.phase !== 'lobby') return;
+      const nextName = sanitizeText(msg.name, 20);
+      if (!nextName || nextName === actor.name) return;
+      const oldName = actor.name;
+      if (actor.id === this.myPlayerId) this.myName = nextName;
+      room.state = {
+        ...room.state,
+        players: room.state.players.map((p) => (p.id === actor.id ? { ...p, name: nextName } : p)),
+      };
+      this.pushSystemMessage(room, `${oldName} changed their name to ${nextName}.`);
+      this.broadcastRoom(room, { type: 'room:state', state: room.state });
+      return;
+    }
+
+    if (type === 'lobby:walls') {
+      if (!actor.isHost || room.state.phase !== 'lobby') return;
+      const wallsEach = clampWallsEach(msg.wallsEach, room.state.mode);
+      room.state = {
+        ...room.state,
+        wallsEach,
+        players: room.state.players.map((p) => ({ ...p, wallsLeft: wallsEach })),
+      };
+      this.broadcastRoom(room, { type: 'room:state', state: room.state });
+      return;
+    }
+
     if (type === 'lobby:add_bot') {
       if (!actor.isHost || room.state.phase !== 'lobby') return;
       const openSeat = this.findFirstOpenSeatIndex(room.state);
@@ -606,12 +700,47 @@ export class BarrierP2PClient {
         isHost: false,
         connected: true,
         mode: room.state.mode,
+        wallsEach: clampWallsEach(room.state.wallsEach, room.state.mode),
       });
       room.state = {
         ...room.state,
         players: [...room.state.players, bot].sort((a, b) => a.seatIndex - b.seatIndex),
       };
       this.pushSystemMessage(room, `${botName} added to the match.`);
+      this.broadcastRoom(room, { type: 'room:state', state: room.state });
+      return;
+    }
+
+    if (type === 'lobby:fill_bots') {
+      if (!actor.isHost || room.state.phase !== 'lobby') return;
+      const wallsEach = clampWallsEach(room.state.wallsEach, room.state.mode);
+      const added: string[] = [];
+      let nextPlayers = [...room.state.players];
+      while (true) {
+        const taken = new Set(nextPlayers.map((p) => p.seatIndex));
+        const openCfg = getSeatConfigs(room.state.mode).find((c) => !taken.has(c.seatIndex));
+        if (!openCfg) break;
+        const botName = `${BOT_NAMES[room.botCounter % BOT_NAMES.length]} (Bot)`;
+        room.botCounter++;
+        nextPlayers.push(
+          createPlayerStateFromSeat(openCfg, {
+            id: `bot-${makeUuid()}`,
+            name: botName,
+            isBot: true,
+            isHost: false,
+            connected: true,
+            mode: room.state.mode,
+            wallsEach,
+          })
+        );
+        added.push(botName);
+      }
+      if (added.length === 0) return;
+      room.state = {
+        ...room.state,
+        players: nextPlayers.sort((a, b) => a.seatIndex - b.seatIndex),
+      };
+      this.pushSystemMessage(room, `Filled ${added.length} open ${added.length === 1 ? 'seat' : 'seats'} with bots.`);
       this.broadcastRoom(room, { type: 'room:state', state: room.state });
       return;
     }
@@ -655,6 +784,7 @@ export class BarrierP2PClient {
       const cfgB = configs.find((c) => c.seatIndex === seatB);
       if (!cfgA || !cfgB || seatA === seatB) return;
 
+      const wallsEach = clampWallsEach(room.state.wallsEach, room.state.mode);
       const nextPlayers = room.state.players
         .map((p) => {
           if (p.seatIndex === seatA) {
@@ -665,6 +795,7 @@ export class BarrierP2PClient {
               isHost: p.isHost,
               connected: p.connected,
               mode: room.state.mode,
+              wallsEach,
             });
           }
           if (p.seatIndex === seatB) {
@@ -675,6 +806,7 @@ export class BarrierP2PClient {
               isHost: p.isHost,
               connected: p.connected,
               mode: room.state.mode,
+              wallsEach,
             });
           }
           return p;
@@ -818,7 +950,7 @@ export class BarrierP2PClient {
     this.emit({ type: 'room:notice', message: 'Host left — you are now hosting the match!' });
 
     const peer = new Peer(peerIdForRoom(roomCode, nextEpoch), {
-      config: { iceServers: ICE_SERVERS },
+      config: PEER_RTC_CONFIG,
     });
     this.peer = peer;
 
@@ -869,6 +1001,16 @@ export class BarrierP2PClient {
         const pid = this.hostRoom.connToPlayer.get(conn);
         if (pid) this.removeGuestFromRoom(this.hostRoom, pid, false);
       });
+    });
+
+    peer.on('disconnected', () => {
+      if (this.peer === peer && !peer.destroyed) {
+        try {
+          peer.reconnect();
+        } catch {
+          // ignore
+        }
+      }
     });
 
     peer.on('error', () => {
@@ -942,6 +1084,7 @@ export class BarrierP2PClient {
       passcode: string;
       turnTimerSec: TurnTimerOption;
       seriesTarget?: SeriesTarget;
+      wallsEach?: number;
     },
     attempt = 0
   ) {
@@ -955,9 +1098,10 @@ export class BarrierP2PClient {
     const passcodeRaw = sanitizeText(opts.passcode, 16);
     const hashed = passcodeRaw ? await hashPasscode(passcodeRaw) : null;
     const seriesTarget: SeriesTarget = opts.seriesTarget ?? 1;
+    const wallsEach = opts.wallsEach !== undefined ? clampWallsEach(opts.wallsEach, opts.mode) : MODE_INFO[opts.mode].wallsEach;
 
     const peer = new Peer(hostPeerId, {
-      config: { iceServers: ICE_SERVERS },
+      config: PEER_RTC_CONFIG,
     });
     this.peer = peer;
 
@@ -973,6 +1117,7 @@ export class BarrierP2PClient {
         isHost: true,
         connected: true,
         mode: opts.mode,
+        wallsEach,
       });
 
       const room: HostRoomState = {
@@ -982,6 +1127,7 @@ export class BarrierP2PClient {
           hasPasscode: Boolean(hashed),
           mode: opts.mode,
           boardSize: getBoardSize(opts.mode),
+          wallsEach,
           phase: 'lobby',
           turnTimerSec: opts.turnTimerSec,
           turnDeadline: null,
@@ -1046,6 +1192,17 @@ export class BarrierP2PClient {
       });
     });
 
+    // Keep signaling socket alive so late-joining 3rd/4th friends always find this host
+    peer.on('disconnected', () => {
+      if (this.peer === peer && !peer.destroyed) {
+        try {
+          peer.reconnect();
+        } catch {
+          // ignore
+        }
+      }
+    });
+
     peer.on('error', (err) => {
       if (this.peer !== peer) return;
       if (err.type === 'unavailable-id' && attempt < 4) {
@@ -1053,7 +1210,8 @@ export class BarrierP2PClient {
         void this.createRoom(opts, attempt + 1);
         return;
       }
-      this.emit({ type: 'status', status: 'error' });
+      this.teardown();
+      this.emit({ type: 'status', status: 'idle' });
       this.emit({
         type: 'error',
         message: 'Could not open peer-to-peer lobby. Check your connection and try again.',
@@ -1081,33 +1239,72 @@ export class BarrierP2PClient {
     this.emit({ type: 'status', status: 'connecting' });
 
     const peer = new Peer({
-      config: { iceServers: ICE_SERVERS },
+      config: PEER_RTC_CONFIG,
     });
     this.peer = peer;
 
     let settled = false;
-    const timeoutId = window.setTimeout(() => {
-      if (!settled && this.peer === peer) {
-        settled = true;
-        this.teardown();
-        this.emit({ type: 'status', status: 'error' });
-        this.emit({
-          type: 'error',
-          code: 'ROOM_NOT_FOUND',
-          message: `Could not reach lobby "${cleanCode}". Make sure the host still has the lobby open.`,
-        });
-      }
-    }, 10_000);
+    let joinedAcked = false;
+    const isAttempt = (opts.epoch ?? 0) === 0 && !isReconnect;
+    let retriedOnce = false;
+    let timeoutId: number | null = null;
 
-    peer.on('open', () => {
-      if (this.peer !== peer) return;
-      const conn = peer.connect(peerIdForRoom(cleanCode, opts.epoch ?? 0), { reliable: true });
+    const clearTimer = () => {
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+    };
+
+    const failJoin = (message: string, code?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      this.teardown();
+      this.emit({ type: 'status', status: 'idle' });
+      this.emit({ type: 'error', code, message });
+    };
+
+    const connectToHost = () => {
+      if (this.peer !== peer || peer.destroyed) return;
+      if (peer.disconnected) {
+        try {
+          peer.reconnect();
+        } catch {
+          // ignore
+        }
+      }
+      if (this.guestConn) {
+        try {
+          this.guestConn.close();
+        } catch {
+          // ignore
+        }
+      }
+
+      clearTimer();
+      timeoutId = window.setTimeout(() => {
+        if (settled || joinedAcked || this.peer !== peer) return;
+        if (isAttempt && !retriedOnce) {
+          retriedOnce = true;
+          this.emit({ type: 'room:notice', message: 'Still connecting — retrying via relay...' });
+          connectToHost();
+          return;
+        }
+        failJoin(
+          `Could not connect to lobby "${cleanCode}". Ask the host to keep the lobby tab open and double-check the code.`,
+          'ROOM_NOT_FOUND'
+        );
+      }, 12_000);
+
+      const conn = peer.connect(peerIdForRoom(cleanCode, opts.epoch ?? 0), {
+        reliable: true,
+        serialization: 'json',
+      });
       this.guestConn = conn;
 
       conn.on('open', () => {
         if (this.guestConn !== conn) return;
-        settled = true;
-        window.clearTimeout(timeoutId);
         conn.send({
           type: 'room:join',
           roomCode: cleanCode,
@@ -1132,6 +1329,9 @@ export class BarrierP2PClient {
         }
 
         if (msg.type === 'room:joined') {
+          settled = true;
+          joinedAcked = true;
+          clearTimer();
           this.isHostMode = false;
           this.myPlayerId = msg.playerId as string;
           this.myToken = msg.playerToken as string;
@@ -1173,36 +1373,76 @@ export class BarrierP2PClient {
           return;
         }
         if (msg.type === 'error') {
+          const code = msg.code as string | undefined;
+          const isJoinReject =
+            !joinedAcked &&
+            (code === 'PASSCODE_REQUIRED' ||
+              code === 'WRONG_PASSCODE' ||
+              code === 'ROOM_FULL' ||
+              code === 'GAME_STARTED');
+          if (isJoinReject) {
+            settled = true;
+            clearTimer();
+            this.teardown();
+            this.emit({ type: 'status', status: 'idle' });
+          }
           this.emit({
             type: 'error',
             message: (msg.message as string) || 'Connection error.',
-            code: msg.code as string | undefined,
+            code,
             roomCode: (msg.roomCode as string | undefined) ?? cleanCode,
           });
         }
       });
 
+      conn.on('error', () => {
+        if (this.guestConn !== conn || joinedAcked) return;
+        if (isAttempt && !retriedOnce) {
+          retriedOnce = true;
+          connectToHost();
+          return;
+        }
+        failJoin(
+          `Connection blocked while reaching "${cleanCode}". Try switching Wi-Fi/mobile data or ask the host to re-open the lobby.`,
+          'ROOM_NOT_FOUND'
+        );
+      });
+
       conn.on('close', () => {
-        if (this.guestConn === conn && this.myPlayerId && !this.isMigrating) {
+        if (this.guestConn !== conn) return;
+        if (this.myPlayerId && !this.isMigrating) {
           this.attemptFailoverMigration();
+          return;
+        }
+        if (!joinedAcked && !settled) {
+          if (isAttempt && !retriedOnce) {
+            retriedOnce = true;
+            this.emit({ type: 'room:notice', message: 'Connection dropped — retrying...' });
+            connectToHost();
+          } else {
+            failJoin(
+              `Connection to lobby "${cleanCode}" closed before joining. Ask the host to keep the lobby tab open.`,
+              'ROOM_NOT_FOUND'
+            );
+          }
         }
       });
+    };
+
+    peer.on('open', () => {
+      if (this.peer !== peer) return;
+      connectToHost();
     });
 
     peer.on('error', (err) => {
       if (this.peer !== peer) return;
-      settled = true;
-      window.clearTimeout(timeoutId);
       const notFound = err.type === 'peer-unavailable';
-      this.teardown();
-      this.emit({ type: 'status', status: 'error' });
-      this.emit({
-        type: 'error',
-        code: notFound ? 'ROOM_NOT_FOUND' : undefined,
-        message: notFound
+      failJoin(
+        notFound
           ? `Lobby "${cleanCode}" wasn't found. Check the code and ask the host to keep their tab open.`
           : 'Could not connect to peer-to-peer signaling. Try again in a moment.',
-      });
+        notFound ? 'ROOM_NOT_FOUND' : undefined
+      );
     });
   }
 

@@ -93,6 +93,12 @@ export function MatchArena({
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const boardSvgRef = useRef<SVGSVGElement | null>(null);
   const dragStartRef = useRef<{ x: number; y: number; orientation: WallOrientation } | null>(null);
+  const dragWallRef = useRef<DragWallState | null>(null);
+  dragWallRef.current = dragWall;
+
+  useEffect(() => {
+    setZoomIdx(0);
+  }, [game.roomCode]);
 
   const boardSize = game.boardSize ?? getBoardSize(game.mode);
   const me = game.players.find((p) => p.id === myPlayerId) ?? null;
@@ -157,50 +163,48 @@ export function MatchArena({
 
     const onUpGlobal = (e: PointerEvent) => {
       const start = dragStartRef.current;
+      const curr = dragWallRef.current;
       dragStartRef.current = null;
-      if (!start) {
-        setDragWall(null);
+      dragWallRef.current = null;
+      setDragWall(null);
+      if (!start) return;
+
+      const dist = Math.hypot(e.clientX - start.x, e.clientY - start.y);
+      const usedOrientation = curr?.orientation ?? start.orientation;
+      const wasDrag = (curr?.active ?? false) || dist >= 8;
+
+      if (!wasDrag) {
+        // Short tap/click toggles click-to-place mode
+        setWallMode((prev) => (prev === usedOrientation ? null : usedOrientation));
         return;
       }
 
-      const dist = Math.hypot(e.clientX - start.x, e.clientY - start.y);
-      setDragWall((curr) => {
-        const usedOrientation = curr?.orientation ?? start.orientation;
-        const wasDrag = (curr?.active ?? false) || dist >= 8;
-
-        if (!wasDrag) {
-          // Short tap/click toggles click-to-place mode
-          setWallMode((prev) => (prev === usedOrientation ? null : usedOrientation));
+      // Dropped after dragging — snap to nearest groove on board
+      const hit = getNearestWallAnchorFromClient(
+        boardSvgRef.current,
+        boardSize,
+        e.clientX,
+        e.clientY
+      );
+      if (hit) {
+        const validation = validateWallPlacement(
+          hit.r,
+          hit.c,
+          usedOrientation,
+          game.activeSeat,
+          game.players,
+          game.walls,
+          true,
+          boardSize
+        );
+        if (validation.valid) {
+          onPlaceWall(hit.r, hit.c, usedOrientation);
+          setWallMode(null);
+          setPreviewWarning(null);
         } else {
-          // Dropped after dragging — snap to nearest groove on board
-          const hit = getNearestWallAnchorFromClient(
-            boardSvgRef.current,
-            boardSize,
-            e.clientX,
-            e.clientY
-          );
-          if (hit) {
-            const validation = validateWallPlacement(
-              hit.r,
-              hit.c,
-              usedOrientation,
-              game.activeSeat,
-              game.players,
-              game.walls,
-              true,
-              boardSize
-            );
-            if (validation.valid) {
-              onPlaceWall(hit.r, hit.c, usedOrientation);
-              setWallMode(null);
-              setPreviewWarning(null);
-            } else {
-              handleInvalidWallWithShake(validation.message);
-            }
-          }
+          handleInvalidWallWithShake(validation.message);
         }
-        return null;
-      });
+      }
     };
 
     window.addEventListener('pointermove', onMoveGlobal);
@@ -547,6 +551,7 @@ export function MatchArena({
               seriesWinsCount={getSeriesWins(opponentIn1v1)}
               seriesTarget={seriesTarget}
               hudBg={theme.hudBg}
+              wallsEach={game.wallsEach}
             />
 
             <div
@@ -598,6 +603,7 @@ export function MatchArena({
               seriesWinsCount={getSeriesWins(selfIn1v1)}
               seriesTarget={seriesTarget}
               hudBg={theme.hudBg}
+              wallsEach={game.wallsEach}
             />
 
             {/* Compact pinch-free zoom bar on small screens */}
@@ -654,6 +660,7 @@ export function MatchArena({
                   seriesWinsCount={getSeriesWins(p)}
                   seriesTarget={seriesTarget}
                   hudBg={theme.hudBg}
+                  wallsEach={game.wallsEach}
                   compact
                 />
               ))}
@@ -723,6 +730,16 @@ export function MatchArena({
                       >
                         <ZoomOut className="w-3.5 h-3.5" />
                       </button>
+                      {zoomIdx > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setZoomIdx(0)}
+                          title="Reset zoom"
+                          className="px-1.5 h-8 rounded-lg bg-[#232631] text-[10px] font-mono font-semibold text-[#CBD2DF] tabular-nums cursor-pointer"
+                        >
+                          {Math.round(zoom * 100)}%
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setZoomIdx((i) => Math.min(ZOOM_LEVELS.length - 1, i + 1))}
@@ -815,6 +832,7 @@ export function MatchArena({
                   seriesWinsCount={getSeriesWins(p)}
                   seriesTarget={seriesTarget}
                   hudBg={theme.hudBg}
+                  wallsEach={game.wallsEach}
                   compact
                 />
               ))}

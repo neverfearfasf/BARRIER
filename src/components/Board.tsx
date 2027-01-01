@@ -304,8 +304,8 @@ export function Board({
         <svg
           ref={svgRef}
           viewBox={`0 0 ${VB_SIZE} ${VB_SIZE}`}
-          className={`w-full h-full block touch-none ${
-            effectiveOrientation && isMyTurn ? 'cursor-crosshair' : 'cursor-default'
+          className={`w-full h-full block ${
+            effectiveOrientation && isMyTurn ? 'touch-none cursor-crosshair' : 'touch-pan-x touch-pan-y cursor-default'
           }`}
           onPointerMove={handlePointerMove}
           onPointerLeave={handlePointerLeave}
@@ -541,7 +541,7 @@ export function Board({
                   y1={y1}
                   x2={x2}
                   y2={y2}
-                  stroke="#F8FAFC"
+                  stroke={theme.wallColor}
                   strokeWidth={geom.wallStroke}
                   strokeLinecap="round"
                 />
@@ -571,7 +571,7 @@ export function Board({
                       y1={y1}
                       x2={x2}
                       y2={y2}
-                      stroke={valid ? '#FFFFFF' : '#FF4D4F'}
+                      stroke={valid ? theme.wallGhostValid : '#FF4D4F'}
                       strokeWidth={geom.wallStroke + 7}
                       strokeLinecap="round"
                       opacity={valid ? 0.28 : 0.3}
@@ -581,7 +581,7 @@ export function Board({
                       y1={y1}
                       x2={x2}
                       y2={y2}
-                      stroke={valid ? '#F8FAFC' : '#FF4D4F'}
+                      stroke={valid ? theme.wallGhostValid : '#FF4D4F'}
                       strokeWidth={geom.wallStroke}
                       strokeLinecap="round"
                       strokeDasharray={valid ? undefined : '16 12'}
