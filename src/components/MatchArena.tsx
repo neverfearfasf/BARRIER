@@ -7,6 +7,7 @@ import {
   HelpCircle,
   LogOut,
   MessageSquare,
+  Palette,
   RotateCcw,
   Route,
   Send,
@@ -14,6 +15,8 @@ import {
   Volume2,
   VolumeX,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   CellPos,
@@ -25,9 +28,12 @@ import {
   validateWallPlacement,
   WallOrientation,
 } from '../../shared/gameEngine';
+import { BoardTheme } from '../lib/themes';
 import { Board, DragWallState, getNearestWallAnchorFromClient } from './Board';
 import { NeverfearLogo, TeamBadgeIcon } from './BrandMark';
 import { PlayerHudBar } from './PlayerHudBar';
+
+const ZOOM_LEVELS = [1, 1.25, 1.5, 1.75] as const;
 
 interface MatchArenaProps {
   game: GameSnapshot;
@@ -35,11 +41,14 @@ interface MatchArenaProps {
   isOnline: boolean;
   chat: ChatMessage[];
   muted: boolean;
+  theme: BoardTheme;
+  onCycleTheme: () => void;
   onToggleMute: () => void;
   onMove: (to: CellPos) => void;
   onPlaceWall: (r: number, c: number, o: WallOrientation) => void;
   onInvalidWall: (message: string) => void;
   onRestart: () => void;
+  onNextRound: () => void;
   onBackToLobby: () => void;
   onExit: () => void;
   onResign: () => void;
@@ -53,11 +62,14 @@ export function MatchArena({
   isOnline,
   chat,
   muted,
+  theme,
+  onCycleTheme,
   onToggleMute,
   onMove,
   onPlaceWall,
   onInvalidWall,
   onRestart,
+  onNextRound,
   onBackToLobby,
   onExit,
   onResign,
@@ -74,6 +86,8 @@ export function MatchArena({
   const [unreadCount, setUnreadCount] = useState(0);
   const [copiedCode, setCopiedCode] = useState(false);
   const [confirmExit, setConfirmExit] = useState(false);
+  const [zoomIdx, setZoomIdx] = useState(0);
+  const zoom = ZOOM_LEVELS[zoomIdx];
 
   const lastChatLenRef = useRef(chat.length);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -308,16 +322,34 @@ export function MatchArena({
         getNearestWallAnchorFromClient(boardSvgRef.current, boardSize, dragWall.clientX, dragWall.clientY)
     );
 
+  const seriesTarget = game.seriesTarget ?? 1;
+  const isBestOfThree = seriesTarget > 1;
+  const roundNumber = game.roundNumber ?? 1;
+  const seriesWins = game.seriesWins ?? {};
+  const getSeriesWins = (p: (typeof game.players)[number]) =>
+    seriesWins[game.mode === 'teams' && p.team ? p.team : p.id] ?? 0;
+
   return (
-    <div className="min-h-screen h-[100dvh] bg-studio-canvas flex flex-col overflow-hidden">
+    <div
+      className="min-h-screen h-[100dvh] flex flex-col overflow-hidden transition-colors duration-300"
+      style={theme.canvasStyle}
+    >
       {/* Slim Top Match Bar */}
-      <header className="w-full max-w-7xl mx-auto px-4 py-2.5 flex items-center justify-between gap-4 shrink-0">
-        <div className="flex items-center gap-4 min-w-0">
+      <header className="w-full max-w-7xl mx-auto px-3 sm:px-4 py-2 sm:py-2.5 flex items-center justify-between gap-2 sm:gap-4 shrink-0">
+        <div className="flex items-center gap-3 sm:gap-4 min-w-0">
           <NeverfearLogo size="sm" />
           <div className="hidden sm:flex items-center gap-2 text-xs text-[#8E96A8] border-l border-white/10 pl-4 whitespace-nowrap">
             <span>{MODE_INFO[game.mode].shortLabel}</span>
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">{boardSize}×{boardSize}</span>
+            {isBestOfThree && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="tabular-nums text-[#FDE047] font-semibold">
+                  Round {roundNumber} (Bo3)
+                </span>
+              </>
+            )}
             <span aria-hidden="true">·</span>
             <span className="tabular-nums">Turn {game.turnNumber}</span>
             {isOnline && (
@@ -341,7 +373,57 @@ export function MatchArena({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+          <div
+            className="hidden sm:flex items-center rounded-xl overflow-hidden bg-[#1A1D25] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]"
+            role="group"
+            aria-label="Board zoom controls"
+          >
+            <button
+              type="button"
+              onClick={() => setZoomIdx((i) => Math.max(0, i - 1))}
+              disabled={zoomIdx === 0}
+              title="Zoom out"
+              aria-label="Zoom out"
+              className="w-8 h-9 flex items-center justify-center text-[#9BA3B4] hover:text-white hover:bg-[#242834] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoomIdx(0)}
+              title="Reset zoom to 100%"
+              className="px-1.5 h-9 text-[11px] font-mono font-semibold text-[#CBD2DF] hover:text-white tabular-nums cursor-pointer"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => setZoomIdx((i) => Math.min(ZOOM_LEVELS.length - 1, i + 1))}
+              disabled={zoomIdx === ZOOM_LEVELS.length - 1}
+              title="Zoom in"
+              aria-label="Zoom in"
+              className="w-8 h-9 flex items-center justify-center text-[#9BA3B4] hover:text-white hover:bg-[#242834] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={onCycleTheme}
+            title={`Theme: ${theme.label} (click to switch)`}
+            aria-label={`Switch board theme (current: ${theme.label})`}
+            className="w-9 h-9 rounded-xl bg-[#1A1D25] hover:bg-[#242834] text-[#9BA3B4] flex items-center justify-center gap-1 transition-colors cursor-pointer relative"
+          >
+            <Palette className="w-4 h-4" />
+            <span
+              className="absolute bottom-1 right-1 w-2 h-2 rounded-full ring-1 ring-[#1A1D25]"
+              style={{ backgroundColor: theme.swatch }}
+              aria-hidden="true"
+            />
+          </button>
+
           <button
             type="button"
             onClick={() => setShowPathHint((s) => !s)}
@@ -450,7 +532,7 @@ export function MatchArena({
 
         {/* 1v1 Iconic Vertical Stack */}
         {isOneVOne && opponentIn1v1 && selfIn1v1 ? (
-          <div className="w-full max-w-[min(92vw,calc(100dvh-230px),600px)] flex flex-col gap-2.5">
+          <div className="w-full max-w-[min(96vw,calc(100dvh-225px),620px)] flex flex-col gap-2">
             <PlayerHudBar
               player={opponentIn1v1}
               mode={game.mode}
@@ -462,29 +544,43 @@ export function MatchArena({
               wallMode={null}
               turnDeadline={game.turnDeadline}
               turnTimerSec={game.turnTimerSec}
+              seriesWinsCount={getSeriesWins(opponentIn1v1)}
+              seriesTarget={seriesTarget}
+              hudBg={theme.hudBg}
             />
 
-            <Board
-              game={game}
-              mySeat={mySeat}
-              isMyTurn={isMyTurn}
-              wallMode={wallMode}
-              dragWall={dragWall}
-              showPathHint={showPathHint}
-              shakeKey={shakeKey}
-              boardRef={boardSvgRef}
-              onMove={(to) => {
-                setWallMode(null);
-                onMove(to);
-              }}
-              onPlaceWall={(r, c, o) => {
-                onPlaceWall(r, c, o);
-                setWallMode(null);
-                setPreviewWarning(null);
-              }}
-              onInvalidWall={handleInvalidWallWithShake}
-              onWallPreviewChange={setPreviewWarning}
-            />
+            <div
+              className={
+                zoom > 1
+                  ? 'w-full overflow-auto max-h-[calc(100dvh-260px)] rounded-[22px]'
+                  : 'w-full'
+              }
+            >
+              <div style={zoom > 1 ? { width: `${zoom * 100}%` } : undefined}>
+                <Board
+                  game={game}
+                  mySeat={mySeat}
+                  isMyTurn={isMyTurn}
+                  wallMode={wallMode}
+                  dragWall={dragWall}
+                  showPathHint={showPathHint}
+                  shakeKey={shakeKey}
+                  theme={theme}
+                  boardRef={boardSvgRef}
+                  onMove={(to) => {
+                    setWallMode(null);
+                    onMove(to);
+                  }}
+                  onPlaceWall={(r, c, o) => {
+                    onPlaceWall(r, c, o);
+                    setWallMode(null);
+                    setPreviewWarning(null);
+                  }}
+                  onInvalidWall={handleInvalidWallWithShake}
+                  onWallPreviewChange={setPreviewWarning}
+                />
+              </div>
+            </div>
 
             <PlayerHudBar
               player={selfIn1v1}
@@ -499,7 +595,44 @@ export function MatchArena({
               onStartDragWall={startDragWall}
               turnDeadline={game.turnDeadline}
               turnTimerSec={game.turnTimerSec}
+              seriesWinsCount={getSeriesWins(selfIn1v1)}
+              seriesTarget={seriesTarget}
+              hudBg={theme.hudBg}
             />
+
+            {/* Compact pinch-free zoom bar on small screens */}
+            <div className="flex sm:hidden items-center justify-center gap-2 pt-0.5">
+              {isBestOfThree && (
+                <span className="text-[11px] font-semibold text-[#FDE047] mr-1 tabular-nums">
+                  Rd {roundNumber} Bo3
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setZoomIdx((i) => Math.max(0, i - 1))}
+                disabled={zoomIdx === 0}
+                aria-label="Zoom out"
+                className="w-8 h-7 rounded-lg bg-[#1A1D25] text-[#CBD2DF] disabled:opacity-35 flex items-center justify-center cursor-pointer"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoomIdx(0)}
+                className="px-2 h-7 rounded-lg bg-[#1A1D25] text-[11px] font-mono font-semibold text-[#CBD2DF] tabular-nums cursor-pointer"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoomIdx((i) => Math.min(ZOOM_LEVELS.length - 1, i + 1))}
+                disabled={zoomIdx === ZOOM_LEVELS.length - 1}
+                aria-label="Zoom in"
+                className="w-8 h-7 rounded-lg bg-[#1A1D25] text-[#CBD2DF] disabled:opacity-35 flex items-center justify-center cursor-pointer"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         ) : (
           /* Spacious 4-Player 11×11 Balanced Arena */
@@ -518,51 +651,89 @@ export function MatchArena({
                   wallMode={null}
                   turnDeadline={game.turnDeadline}
                   turnTimerSec={game.turnTimerSec}
+                  seriesWinsCount={getSeriesWins(p)}
+                  seriesTarget={seriesTarget}
+                  hudBg={theme.hudBg}
                   compact
                 />
               ))}
             </div>
 
-            <div className="w-full max-w-[min(92vw,calc(100dvh-250px),650px)] flex flex-col gap-2 shrink-0">
-              <Board
-                game={game}
-                mySeat={mySeat}
-                isMyTurn={isMyTurn}
-                wallMode={wallMode}
-                dragWall={dragWall}
-                showPathHint={showPathHint}
-                shakeKey={shakeKey}
-                boardRef={boardSvgRef}
-                onMove={(to) => {
-                  setWallMode(null);
-                  onMove(to);
-                }}
-                onPlaceWall={(r, c, o) => {
-                  onPlaceWall(r, c, o);
-                  setWallMode(null);
-                  setPreviewWarning(null);
-                }}
-                onInvalidWall={handleInvalidWallWithShake}
-                onWallPreviewChange={setPreviewWarning}
-              />
+            <div className="w-full max-w-[min(96vw,calc(100dvh-245px),660px)] flex flex-col gap-2 shrink-0">
+              <div
+                className={
+                  zoom > 1
+                    ? 'w-full overflow-auto max-h-[calc(100dvh-295px)] rounded-[22px]'
+                    : 'w-full'
+                }
+              >
+                <div style={zoom > 1 ? { width: `${zoom * 100}%` } : undefined}>
+                  <Board
+                    game={game}
+                    mySeat={mySeat}
+                    isMyTurn={isMyTurn}
+                    wallMode={wallMode}
+                    dragWall={dragWall}
+                    showPathHint={showPathHint}
+                    shakeKey={shakeKey}
+                    theme={theme}
+                    boardRef={boardSvgRef}
+                    onMove={(to) => {
+                      setWallMode(null);
+                      onMove(to);
+                    }}
+                    onPlaceWall={(r, c, o) => {
+                      onPlaceWall(r, c, o);
+                      setWallMode(null);
+                      setPreviewWarning(null);
+                    }}
+                    onInvalidWall={handleInvalidWallWithShake}
+                    onWallPreviewChange={setPreviewWarning}
+                  />
+                </div>
+              </div>
 
               {/* Compact Drag-and-Drop Barrier Action Dock */}
               {me && (
-                <div className="flex items-center justify-between gap-3 rounded-2xl bg-[#1A1D25] px-4 py-2 shadow-[0_0_0_1px_rgba(255,255,255,0.07)]">
+                <div
+                  className="flex items-center justify-between gap-2 sm:gap-3 rounded-2xl px-3 sm:px-4 py-2 shadow-[0_0_0_1px_rgba(255,255,255,0.07)]"
+                  style={{ backgroundColor: theme.hudBg }}
+                >
                   <div className="flex items-center gap-2 text-xs text-[#9BA3B4] min-w-0">
                     <span
                       className="w-3 h-3 rounded-full shrink-0"
                       style={{ backgroundColor: me.color }}
                     />
                     <span className="truncate font-medium text-[#E2E6EE]">
-                      {dragWall?.active ? 'Drop on Groove' : wallMode ? 'Barrier Mode' : 'Move or Drag Barrier'}
+                      {dragWall?.active ? 'Drop on Groove' : wallMode ? 'Barrier Mode' : 'Move or Drag'}
                     </span>
                     <span className="hidden sm:inline text-[#6E768A] tabular-nums">
                       · {me.wallsLeft} left
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                    <div className="flex sm:hidden items-center gap-1 mr-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setZoomIdx((i) => Math.max(0, i - 1))}
+                        disabled={zoomIdx === 0}
+                        aria-label="Zoom out"
+                        className="w-7 h-8 rounded-lg bg-[#232631] text-[#CBD2DF] disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                      >
+                        <ZoomOut className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setZoomIdx((i) => Math.min(ZOOM_LEVELS.length - 1, i + 1))}
+                        disabled={zoomIdx === ZOOM_LEVELS.length - 1}
+                        aria-label="Zoom in"
+                        className="w-7 h-8 rounded-lg bg-[#232631] text-[#CBD2DF] disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                      >
+                        <ZoomIn className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
                     <button
                       type="button"
                       onClick={() => setWallMode(null)}
@@ -641,6 +812,9 @@ export function MatchArena({
                   wallMode={null}
                   turnDeadline={game.turnDeadline}
                   turnTimerSec={game.turnTimerSec}
+                  seriesWinsCount={getSeriesWins(p)}
+                  seriesTarget={seriesTarget}
+                  hudBg={theme.hudBg}
                   compact
                 />
               ))}
@@ -826,7 +1000,11 @@ export function MatchArena({
             </div>
 
             <p className="text-xs font-semibold uppercase tracking-[0.16em] text-[#8E96A8] mb-1">
-              Neverfear Studios
+              {isBestOfThree
+                ? game.seriesComplete
+                  ? 'Series Champion · Best of 3'
+                  : `Round ${roundNumber} Complete · Best of 3`
+                : 'Neverfear Studios'}
             </p>
             <h2 className="text-3xl font-extrabold text-[#F8FAFC] mb-1.5 flex items-center justify-center gap-2">
               {game.winnerTeam && (
@@ -842,41 +1020,66 @@ export function MatchArena({
             </h2>
             <p className="text-sm text-[#A5AEBF] mb-6">
               {game.winReason === 'resign'
-                ? 'Match decided by resignation.'
+                ? 'Round decided by resignation.'
                 : didIWin
-                  ? 'Brilliant routing — you crossed to the opposite edge first.'
+                  ? isBestOfThree && !game.seriesComplete
+                    ? 'Point scored! First to 2 round wins takes the series.'
+                    : 'Brilliant routing — you crossed to the opposite edge first.'
                   : `${winnerPlayer?.name ?? 'Opponent'} reached their goal edge in ${game.turnNumber} turns.`}
             </p>
 
             <div className="rounded-2xl bg-[#12141A] divide-y divide-white/6 mb-6 text-left overflow-hidden">
-              {game.players.map((p) => (
-                <div key={p.id} className="px-4 py-2.5 flex items-center justify-between text-xs tabular-nums">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: p.color }} />
-                    <span className="font-semibold text-[#F1F3F7] truncate">{p.name}</span>
+              {game.players.map((p) => {
+                const wins = getSeriesWins(p);
+                return (
+                  <div key={p.id} className="px-4 py-2.5 flex items-center justify-between text-xs tabular-nums">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: p.color }} />
+                      <span className="font-semibold text-[#F1F3F7] truncate">{p.name}</span>
+                    </div>
+                    <div className="flex items-center gap-2.5 text-[#8E96A8] shrink-0">
+                      {isBestOfThree && (
+                        <>
+                          <span className="font-semibold text-[#FDE047]">
+                            {wins}/{seriesTarget}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                        </>
+                      )}
+                      <span>{p.movesCount} moves</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{p.wallsPlaced} walls</span>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-3 text-[#8E96A8] shrink-0">
-                    <span>{p.movesCount} moves</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{p.wallsPlaced} walls</span>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="flex flex-col sm:flex-row gap-2.5">
               {!isOnline || isHost ? (
-                <button
-                  type="button"
-                  onClick={onRestart}
-                  className="flex-1 py-3 rounded-xl bg-[#FF5E5B] hover:bg-[#ff706d] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                >
-                  <RotateCcw className="w-4 h-4" />
-                  Play Again
-                </button>
+                isBestOfThree && !game.seriesComplete ? (
+                  <button
+                    type="button"
+                    onClick={onNextRound}
+                    className="flex-1 py-3 rounded-xl bg-[#FF5E5B] hover:bg-[#ff706d] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    Next Round ({roundNumber + 1})
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onRestart}
+                    className="flex-1 py-3 rounded-xl bg-[#FF5E5B] hover:bg-[#ff706d] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    {isBestOfThree ? 'New Series' : 'Play Again'}
+                  </button>
+                )
               ) : (
                 <div className="flex-1 py-3 rounded-xl bg-[#222632] text-xs font-medium text-[#9BA3B4] flex items-center justify-center">
-                  Waiting for host rematch...
+                  {isBestOfThree && !game.seriesComplete
+                    ? 'Waiting for host to start next round...'
+                    : 'Waiting for host rematch...'}
                 </div>
               )}
 

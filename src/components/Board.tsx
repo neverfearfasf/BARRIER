@@ -9,6 +9,7 @@ import {
   validateWallPlacement,
   WallOrientation,
 } from '../../shared/gameEngine';
+import { BOARD_THEMES, BoardTheme } from '../lib/themes';
 
 const VB_SIZE = 900;
 
@@ -27,6 +28,7 @@ interface BoardProps {
   dragWall: DragWallState | null;
   showPathHint: boolean;
   shakeKey: number;
+  theme?: BoardTheme;
   boardRef?: React.RefObject<SVGSVGElement | null>;
   onMove: (to: CellPos) => void;
   onPlaceWall: (r: number, c: number, o: WallOrientation) => void;
@@ -122,6 +124,7 @@ export function Board({
   dragWall,
   showPathHint,
   shakeKey,
+  theme = BOARD_THEMES.obsidian,
   boardRef,
   onMove,
   onPlaceWall,
@@ -244,7 +247,7 @@ export function Board({
       const north = game.players.find((p) => p.goalEdge === 'bottom');
       if (r === 0 && south) return south.goalTint;
       if (r === boardSize - 1 && north) return north.goalTint;
-      return '#2C2F38';
+      return theme.tileA;
     }
     if (r === 0 && c > 0 && c < boardSize - 1) {
       const p = game.players.find((pl) => pl.goalEdge === 'top');
@@ -263,7 +266,7 @@ export function Board({
       if (p) return p.goalTint;
     }
     // Subtle checkerboard hint in center of 11x11 for enhanced spatial depth
-    return (r + c) % 2 === 0 ? '#2C2F38' : '#282B34';
+    return (r + c) % 2 === 0 ? theme.tileA : theme.tileB;
   };
 
   const getWallLineCoords = (r: number, c: number, o: WallOrientation) => {
@@ -291,10 +294,11 @@ export function Board({
       className={`relative w-full aspect-square select-none ${shakeKey > 0 ? 'animate-board-shake' : ''}`}
     >
       <div
-        className={`w-full h-full rounded-[22px] bg-[#181A21] overflow-hidden transition-shadow duration-200 ${
+        style={{ backgroundColor: theme.bezelBg }}
+        className={`w-full h-full rounded-[22px] overflow-hidden transition-shadow duration-200 ${
           dragWall?.active
-            ? 'shadow-[0_24px_65px_-16px_rgba(0,0,0,0.9),0_0_0_2px_rgba(248,250,252,0.28)]'
-            : 'shadow-[0_24px_60px_-20px_rgba(0,0,0,0.85),0_0_0_1px_rgba(255,255,255,0.06)]'
+            ? 'shadow-[0_24px_65px_-16px_rgba(0,0,0,0.9),0_0_0_2px_rgba(248,250,252,0.34)]'
+            : 'shadow-[0_24px_60px_-20px_rgba(0,0,0,0.85),0_0_0_1px_rgba(255,255,255,0.08)]'
         }`}
       >
         <svg

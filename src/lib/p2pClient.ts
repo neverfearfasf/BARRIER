@@ -3,6 +3,7 @@ import {
   applyGameAction,
   ChatMessage,
   chooseBotAction,
+  createNextRoundState,
   createPlayerStateFromSeat,
   GameAction,
   GameMode,
@@ -12,6 +13,8 @@ import {
   getSeatConfigs,
   MODE_INFO,
   PlayerState,
+  recordRoundResignWin,
+  SeriesTarget,
   TurnTimerOption,
   WallOrientation,
 } from '../../shared/gameEngine';
@@ -32,6 +35,7 @@ export type P2PEvent =
   | { type: 'room:state'; state: GameSnapshot }
   | { type: 'room:left' }
   | { type: 'room:kicked'; message: string }
+  | { type: 'room:notice'; message: string }
   | { type: 'chat:message'; message: ChatMessage }
   | { type: 'error'; message: string; code?: string; roomCode?: string };
 
@@ -59,8 +63,9 @@ function generateRoomCode(): string {
   return out;
 }
 
-function peerIdForRoom(code: string): string {
-  return `${PEER_PREFIX}${code.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+function peerIdForRoom(code: string, epoch = 0): string {
+  const base = `${PEER_PREFIX}${code.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+  return epoch > 0 ? `${base}-m${epoch}` : base;
 }
 
 function sanitizeText(raw: unknown, maxLen: number): string {
@@ -93,6 +98,10 @@ function isValidTimer(val: unknown): val is TurnTimerOption {
   return val === 0 || val === 30 || val === 60;
 }
 
+function isValidSeriesTarget(val: unknown): val is SeriesTarget {
+  return val === 1 || val === 2;
+}
+
 interface HostRoomState {
   state: GameSnapshot;
   passcodeHash: string | null;
@@ -107,6 +116,7 @@ interface HostRoomState {
   botCounter: number;
   hostPlayerId: string;
   hostToken: string;
+  acceptingMigrations: boolean;
 }
 
 export class BarrierP2PClient {
@@ -115,7 +125,11 @@ export class BarrierP2PClient {
   private guestConn: DataConnection | null = null;
   private myPlayerId = '';
   private myToken = '';
+  private myName = '';
   private isHostMode = false;
+  private lastGuestState: GameSnapshot | null = null;
+  private lastGuestChat: ChatMessage[] = [];
+  private isMigrating = false;
   private handlers = new Set<EventHandler>();
   public status: 'idle' | 'connecting' | 'connected' | 'error' = 'idle';
 
@@ -134,7 +148,7 @@ export class BarrierP2PClient {
     }
   }
 
-  private teardown() {
+  private teardown(preserveGuestSnapshot = false) {
     if (this.hostRoom) {
       this.clearHostTimers(this.hostRoom);
       for (const conn of this.hostRoom.conns.values()) {
@@ -163,8 +177,13 @@ export class BarrierP2PClient {
       this.peer = null;
     }
     this.isHostMode = false;
-    this.myPlayerId = '';
-    this.myToken = '';
+    if (!preserveGuestSnapshot) {
+      this.myPlayerId = '';
+      this.myToken = '';
+      this.lastGuestState = null;
+      this.lastGuestChat = [];
+      this.isMigrating = false;
+    }
   }
 
   private clearHostTimers(room: HostRoomState) {
@@ -185,13 +204,11 @@ export class BarrierP2PClient {
   }
 
   private broadcastRoom(room: HostRoomState, payload: Record<string, unknown>) {
-    // Deliver locally to host
     if (payload.type === 'room:state') {
       this.emit({ type: 'room:state', state: payload.state as GameSnapshot });
     } else if (payload.type === 'chat:message') {
       this.emit({ type: 'chat:message', message: payload.message as ChatMessage });
     }
-    // Deliver to all connected WebRTC guests
     for (const conn of room.conns.values()) {
       this.sendConn(conn, payload);
     }
@@ -251,43 +268,26 @@ export class BarrierP2PClient {
       winnerSeat: null,
       winnerTeam: null,
       winReason: null,
+      roundNumber: 1,
+      seriesWins: {},
+      seriesComplete: false,
       turnDeadline: null,
       lastAction: null,
       phase: 'lobby',
     };
   }
 
-  private resetMatchState(room: HostRoomState) {
+  private startRound(room: HostRoomState, resetSeries: boolean) {
     this.clearHostTimers(room);
-    const configs = getSeatConfigs(room.state.mode);
-    const nextPlayers = room.state.players
-      .map((p) => {
-        const seat = configs.find((c) => c.seatIndex === p.seatIndex) ?? configs[0];
-        return createPlayerStateFromSeat(seat, {
-          id: p.id,
-          name: p.name,
-          isBot: p.isBot,
-          isHost: p.id === room.hostPlayerId,
-          connected: p.isBot ? true : p.id === room.hostPlayerId || room.conns.has(p.id),
-          mode: room.state.mode,
-        });
-      })
-      .sort((a, b) => a.seatIndex - b.seatIndex);
-
-    const now = Date.now();
+    room.state = createNextRoundState(room.state, resetSeries);
+    // Re-verify live connection flags
     room.state = {
       ...room.state,
-      boardSize: getBoardSize(room.state.mode),
-      players: nextPlayers,
-      walls: [],
-      activeSeat: nextPlayers[0]?.seatIndex ?? 0,
-      turnNumber: 1,
-      winnerSeat: null,
-      winnerTeam: null,
-      winReason: null,
-      phase: 'playing',
-      turnDeadline: room.state.turnTimerSec > 0 ? now + room.state.turnTimerSec * 1000 : null,
-      lastAction: null,
+      players: room.state.players.map((p) => ({
+        ...p,
+        isHost: p.id === room.hostPlayerId,
+        connected: p.isBot ? true : p.id === room.hostPlayerId || room.conns.has(p.id),
+      })),
     };
     this.broadcastRoom(room, { type: 'room:state', state: room.state });
     this.scheduleHostHooks(room);
@@ -317,8 +317,8 @@ export class BarrierP2PClient {
             this.pushSystemMessage(
               room,
               room.state.winnerTeam
-                ? `Team ${room.state.winnerTeam === 'ember' ? 'Ember' : 'Tide'} wins the match!`
-                : `${w?.name ?? 'Player'} reached their side first!`
+                ? `Team ${room.state.winnerTeam === 'ember' ? 'Ember' : 'Tide'} wins round ${room.state.roundNumber ?? 1}!`
+                : `${w?.name ?? 'Player'} wins round ${room.state.roundNumber ?? 1}!`
             );
           } else {
             this.scheduleHostHooks(room);
@@ -370,7 +370,18 @@ export class BarrierP2PClient {
   private getAuthenticatedPlayer(room: HostRoomState, playerId: unknown, playerToken: unknown): PlayerState | null {
     if (typeof playerId !== 'string' || typeof playerToken !== 'string') return null;
     const expected = room.tokens.get(playerId);
-    if (!expected || !timingSafeEqualStr(playerToken, expected)) return null;
+    // Allow tokenless seat claim strictly during an unprompted failover migration window
+    if (!expected) {
+      if (room.acceptingMigrations) {
+        const candidate = room.state.players.find((p) => p.id === playerId && !p.isBot && p.id !== room.hostPlayerId);
+        if (candidate) {
+          room.tokens.set(playerId, playerToken);
+          return candidate;
+        }
+      }
+      return null;
+    }
+    if (!timingSafeEqualStr(playerToken, expected)) return null;
     return room.state.players.find((p) => p.id === playerId) ?? null;
   }
 
@@ -439,7 +450,7 @@ export class BarrierP2PClient {
     };
 
     if (type === 'room:join' && conn) {
-      // Check seamless reconnect with existing token
+      // Check seamless reconnect or host-migration rejoin
       if (typeof msg.playerId === 'string' && typeof msg.playerToken === 'string') {
         const existing = this.getAuthenticatedPlayer(room, msg.playerId, msg.playerToken);
         if (existing) {
@@ -516,7 +527,6 @@ export class BarrierP2PClient {
       return;
     }
 
-    // Authenticated actions
     const actor = this.getAuthenticatedPlayer(room, msg.playerId, msg.playerToken);
     if (!actor) {
       replyError('Session expired. Please rejoin the lobby.');
@@ -525,8 +535,7 @@ export class BarrierP2PClient {
 
     if (type === 'room:leave') {
       if (actor.id === room.hostPlayerId) {
-        this.teardown();
-        this.emit({ type: 'room:left' });
+        this.leaveRoom();
       } else {
         this.removeGuestFromRoom(room, actor.id, true);
         if (conn) this.sendConn(conn, { type: 'room:left' });
@@ -568,6 +577,17 @@ export class BarrierP2PClient {
     if (type === 'lobby:timer') {
       if (!actor.isHost || room.state.phase !== 'lobby' || !isValidTimer(msg.turnTimerSec)) return;
       room.state = { ...room.state, turnTimerSec: msg.turnTimerSec };
+      this.broadcastRoom(room, { type: 'room:state', state: room.state });
+      return;
+    }
+
+    if (type === 'lobby:series') {
+      if (!actor.isHost || room.state.phase !== 'lobby' || !isValidSeriesTarget(msg.seriesTarget)) return;
+      room.state = { ...room.state, seriesTarget: msg.seriesTarget };
+      this.pushSystemMessage(
+        room,
+        msg.seriesTarget === 2 ? 'Series format set to Best of 3.' : 'Series format set to Single Match.'
+      );
       this.broadcastRoom(room, { type: 'room:state', state: room.state });
       return;
     }
@@ -673,7 +693,7 @@ export class BarrierP2PClient {
         replyError(`Need ${required} players (or add bots) to start ${MODE_INFO[room.state.mode].label}.`);
         return;
       }
-      this.resetMatchState(room);
+      this.startRound(room, true);
       this.pushSystemMessage(room, 'Match started! Race to your opposite edge.');
       return;
     }
@@ -712,12 +732,22 @@ export class BarrierP2PClient {
         this.pushSystemMessage(
           room,
           room.state.winnerTeam
-            ? `Team ${room.state.winnerTeam === 'ember' ? 'Ember' : 'Tide'} wins the match!`
-            : `${w?.name ?? actor.name} wins!`
+            ? `Team ${room.state.winnerTeam === 'ember' ? 'Ember' : 'Tide'} wins round ${room.state.roundNumber ?? 1}!`
+            : `${w?.name ?? actor.name} wins round ${room.state.roundNumber ?? 1}!`
         );
       } else {
         this.scheduleHostHooks(room);
       }
+      return;
+    }
+
+    if (type === 'game:next_round') {
+      if (!actor.isHost) {
+        replyError('Only the host can start the next round.');
+        return;
+      }
+      this.startRound(room, false);
+      this.pushSystemMessage(room, `Round ${room.state.roundNumber ?? 1} started!`);
       return;
     }
 
@@ -726,8 +756,8 @@ export class BarrierP2PClient {
         replyError('Only the host can start a rematch.');
         return;
       }
-      this.resetMatchState(room);
-      this.pushSystemMessage(room, 'Rematch started!');
+      this.startRound(room, true);
+      this.pushSystemMessage(room, 'New match started!');
       return;
     }
 
@@ -743,40 +773,188 @@ export class BarrierP2PClient {
     if (type === 'game:resign') {
       if (room.state.phase !== 'playing') return;
       this.clearHostTimers(room);
-      const opponents = room.state.players.filter((p) =>
-        room.state.mode === 'teams' ? p.team !== actor.team : p.seatIndex !== actor.seatIndex
-      );
-      const winner = opponents[0] ?? room.state.players[0];
-      room.state = {
-        ...room.state,
-        phase: 'finished',
-        winnerSeat: winner.seatIndex,
-        winnerTeam: room.state.mode === 'teams' ? winner.team : null,
-        winReason: 'resign',
-        turnDeadline: null,
-        lastAction: { type: 'resign', seatIndex: actor.seatIndex, timestamp: Date.now() },
-      };
+      room.state = recordRoundResignWin(room.state, actor);
       this.pushSystemMessage(room, `${actor.name} resigned.`);
       this.broadcastRoom(room, { type: 'room:state', state: room.state });
     }
   }
 
-  public async createRoom(opts: {
-    playerName: string;
-    roomName: string;
-    mode: GameMode;
-    passcode: string;
-    turnTimerSec: TurnTimerOption;
-  }, attempt = 0) {
+  private promoteSelfToHost(
+    snapshot: GameSnapshot,
+    chat: ChatMessage[],
+    oldHostId: string,
+    nextEpoch: number,
+    handedTokens?: Array<[string, string]>
+  ) {
+    const myId = this.myPlayerId;
+    const myToken = this.myToken;
+    const roomCode = snapshot.roomCode;
+
+    // Convert departing host into a bot so the match continues smoothly
+    const nextPlayers = snapshot.players.map((p) => {
+      if (p.id === oldHostId) {
+        return {
+          ...p,
+          isHost: false,
+          isBot: true,
+          connected: true,
+          name: `${p.name.replace(/\s*\(Bot\)$/i, '')} (Bot)`,
+        };
+      }
+      if (p.id === myId) {
+        return { ...p, isHost: true, connected: true };
+      }
+      return { ...p, isHost: false };
+    });
+
+    const migratedState: GameSnapshot = {
+      ...snapshot,
+      migrationEpoch: nextEpoch,
+      players: nextPlayers,
+    };
+
+    this.teardown(true);
+    this.emit({ type: 'status', status: 'connecting' });
+    this.emit({ type: 'room:notice', message: 'Host left — you are now hosting the match!' });
+
+    const peer = new Peer(peerIdForRoom(roomCode, nextEpoch), {
+      config: { iceServers: ICE_SERVERS },
+    });
+    this.peer = peer;
+
+    peer.on('open', () => {
+      if (this.peer !== peer) return;
+      const tokens = new Map<string, string>(handedTokens ?? []);
+      tokens.set(myId, myToken);
+      tokens.delete(oldHostId);
+
+      const room: HostRoomState = {
+        state: migratedState,
+        passcodeHash: null,
+        passcodeSalt: null,
+        tokens,
+        conns: new Map(),
+        connToPlayer: new Map(),
+        lastChatAt: new Map(),
+        chat: [...chat],
+        botTimer: null,
+        turnTimer: null,
+        botCounter: 1,
+        hostPlayerId: myId,
+        hostToken: myToken,
+        acceptingMigrations: true,
+      };
+      // Close automatic tokenless claim window after 15 seconds
+      window.setTimeout(() => {
+        if (this.hostRoom === room) room.acceptingMigrations = false;
+      }, 15_000);
+
+      this.hostRoom = room;
+      this.isHostMode = true;
+      this.isMigrating = false;
+
+      this.emit({ type: 'status', status: 'connected' });
+      this.emit({ type: 'room:state', state: room.state });
+      this.pushSystemMessage(room, `${nextPlayers.find((p) => p.id === myId)?.name ?? 'New host'} took over as host.`);
+      this.scheduleHostHooks(room);
+    });
+
+    peer.on('connection', (conn) => {
+      conn.on('data', (raw) => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+        void this.handleIncomingOnHost(conn, raw as Record<string, unknown>);
+      });
+      conn.on('close', () => {
+        if (!this.hostRoom) return;
+        const pid = this.hostRoom.connToPlayer.get(conn);
+        if (pid) this.removeGuestFromRoom(this.hostRoom, pid, false);
+      });
+    });
+
+    peer.on('error', () => {
+      this.isMigrating = false;
+      this.emit({ type: 'status', status: 'error' });
+      this.emit({ type: 'room:kicked', message: 'Host migration failed. Please create a new lobby.' });
+    });
+  }
+
+  private attemptFailoverMigration(explicitNewHostId?: string, explicitEpoch?: number, handedTokens?: Array<[string, string]>) {
+    if (this.isMigrating || !this.lastGuestState) {
+      this.teardown();
+      this.emit({ type: 'room:kicked', message: 'Disconnected from the host lobby.' });
+      return;
+    }
+
+    const snapshot = this.lastGuestState;
+    const oldHost = snapshot.players.find((p) => p.isHost);
+    if (!oldHost || (snapshot.phase !== 'playing' && snapshot.phase !== 'finished')) {
+      this.teardown();
+      this.emit({ type: 'room:kicked', message: 'The host closed the lobby.' });
+      return;
+    }
+
+    const survivingHumans = snapshot.players
+      .filter((p) => !p.isBot && p.id !== oldHost.id && p.connected !== false)
+      .sort((a, b) => a.seatIndex - b.seatIndex);
+
+    if (survivingHumans.length === 0) {
+      this.teardown();
+      this.emit({ type: 'room:kicked', message: 'Host left the match.' });
+      return;
+    }
+
+    const chosenHostId = explicitNewHostId ?? survivingHumans[0].id;
+    const nextEpoch = explicitEpoch ?? (snapshot.migrationEpoch ?? 0) + 1;
+    this.isMigrating = true;
+
+    if (chosenHostId === this.myPlayerId) {
+      this.promoteSelfToHost(snapshot, this.lastGuestChat, oldHost.id, nextEpoch, handedTokens);
+      return;
+    }
+
+    // Other surviving guests wait briefly then connect to the new host's deterministic peer ID
+    const newHostName = snapshot.players.find((p) => p.id === chosenHostId)?.name ?? 'next player';
+    this.emit({ type: 'room:notice', message: `Host disconnected — reconnecting to ${newHostName}...` });
+    const savedId = this.myPlayerId;
+    const savedToken = this.myToken;
+    const savedName = this.myName;
+    const roomCode = snapshot.roomCode;
+
+    this.teardown(true);
+    window.setTimeout(() => {
+      this.isMigrating = false;
+      this.joinRoom({
+        roomCode,
+        playerName: savedName,
+        passcode: '',
+        playerId: savedId,
+        playerToken: savedToken,
+        epoch: nextEpoch,
+      });
+    }, 1100);
+  }
+
+  public async createRoom(
+    opts: {
+      playerName: string;
+      roomName: string;
+      mode: GameMode;
+      passcode: string;
+      turnTimerSec: TurnTimerOption;
+      seriesTarget?: SeriesTarget;
+    },
+    attempt = 0
+  ) {
     this.teardown();
     this.emit({ type: 'status', status: 'connecting' });
 
     const roomCode = generateRoomCode();
-    const hostPeerId = peerIdForRoom(roomCode);
+    const hostPeerId = peerIdForRoom(roomCode, 0);
     const playerName = sanitizeText(opts.playerName, 20) || 'Host';
     const roomName = sanitizeText(opts.roomName, 32) || `${playerName}'s ${MODE_INFO[opts.mode].shortLabel} Room`;
     const passcodeRaw = sanitizeText(opts.passcode, 16);
     const hashed = passcodeRaw ? await hashPasscode(passcodeRaw) : null;
+    const seriesTarget: SeriesTarget = opts.seriesTarget ?? 1;
 
     const peer = new Peer(hostPeerId, {
       config: { iceServers: ICE_SERVERS },
@@ -814,6 +992,11 @@ export class BarrierP2PClient {
           winnerSeat: null,
           winnerTeam: null,
           winReason: null,
+          seriesTarget,
+          roundNumber: 1,
+          seriesWins: {},
+          seriesComplete: false,
+          migrationEpoch: 0,
           lastAction: null,
         },
         passcodeHash: hashed?.hash ?? null,
@@ -828,12 +1011,14 @@ export class BarrierP2PClient {
         botCounter: 0,
         hostPlayerId,
         hostToken,
+        acceptingMigrations: false,
       };
 
       this.hostRoom = room;
       this.isHostMode = true;
       this.myPlayerId = hostPlayerId;
       this.myToken = hostToken;
+      this.myName = playerName;
 
       this.emit({ type: 'status', status: 'connected' });
       this.emit({
@@ -882,6 +1067,7 @@ export class BarrierP2PClient {
     passcode: string;
     playerId?: string;
     playerToken?: string;
+    epoch?: number;
   }) {
     const cleanCode = sanitizeText(opts.roomCode, 10).toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (!cleanCode) {
@@ -889,7 +1075,9 @@ export class BarrierP2PClient {
       return;
     }
 
-    this.teardown();
+    const isReconnect = Boolean(opts.playerId && opts.playerToken);
+    this.teardown(isReconnect);
+    this.myName = sanitizeText(opts.playerName, 20) || 'Player';
     this.emit({ type: 'status', status: 'connecting' });
 
     const peer = new Peer({
@@ -913,7 +1101,7 @@ export class BarrierP2PClient {
 
     peer.on('open', () => {
       if (this.peer !== peer) return;
-      const conn = peer.connect(peerIdForRoom(cleanCode), { reliable: true });
+      const conn = peer.connect(peerIdForRoom(cleanCode, opts.epoch ?? 0), { reliable: true });
       this.guestConn = conn;
 
       conn.on('open', () => {
@@ -923,7 +1111,7 @@ export class BarrierP2PClient {
         conn.send({
           type: 'room:join',
           roomCode: cleanCode,
-          playerName: sanitizeText(opts.playerName, 20) || 'Player',
+          playerName: this.myName,
           passcode: sanitizeText(opts.passcode, 16),
           playerId: opts.playerId,
           playerToken: opts.playerToken,
@@ -933,27 +1121,44 @@ export class BarrierP2PClient {
       conn.on('data', (raw) => {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
         const msg = raw as Record<string, unknown>;
+
+        if (msg.type === 'host:handoff') {
+          this.attemptFailoverMigration(
+            msg.newHostId as string,
+            Number(msg.epoch),
+            msg.tokens as Array<[string, string]> | undefined
+          );
+          return;
+        }
+
         if (msg.type === 'room:joined') {
           this.isHostMode = false;
           this.myPlayerId = msg.playerId as string;
           this.myToken = msg.playerToken as string;
+          this.lastGuestState = msg.state as GameSnapshot;
+          this.lastGuestChat = (msg.chat as ChatMessage[]) ?? [];
           this.emit({ type: 'status', status: 'connected' });
           this.emit({
             type: 'room:joined',
-            state: msg.state as GameSnapshot,
+            state: this.lastGuestState,
             playerId: this.myPlayerId,
             playerToken: this.myToken,
-            chat: (msg.chat as ChatMessage[]) ?? [],
+            chat: this.lastGuestChat,
             isHost: false,
           });
           return;
         }
         if (msg.type === 'room:state') {
-          this.emit({ type: 'room:state', state: msg.state as GameSnapshot });
+          this.lastGuestState = msg.state as GameSnapshot;
+          this.emit({ type: 'room:state', state: this.lastGuestState });
           return;
         }
         if (msg.type === 'chat:message') {
-          this.emit({ type: 'chat:message', message: msg.message as ChatMessage });
+          const cm = msg.message as ChatMessage;
+          if (!this.lastGuestChat.some((x) => x.id === cm.id)) {
+            this.lastGuestChat = [...this.lastGuestChat.slice(-59), cm];
+          }
+          this.emit({ type: 'chat:message', message: cm });
           return;
         }
         if (msg.type === 'room:left') {
@@ -978,12 +1183,8 @@ export class BarrierP2PClient {
       });
 
       conn.on('close', () => {
-        if (this.guestConn === conn && this.myPlayerId) {
-          this.teardown();
-          this.emit({
-            type: 'room:kicked',
-            message: 'Disconnected from the host lobby.',
-          });
+        if (this.guestConn === conn && this.myPlayerId && !this.isMigrating) {
+          this.attemptFailoverMigration();
         }
       });
     });
@@ -1026,12 +1227,35 @@ export class BarrierP2PClient {
   }
 
   public leaveRoom() {
-    if (this.isHostMode) {
-      // Notify connected guests politely before destroying peer
-      if (this.hostRoom) {
-        for (const conn of this.hostRoom.conns.values()) {
-          this.sendConn(conn, { type: 'room:kicked', message: 'The host closed the lobby.' });
+    if (this.isHostMode && this.hostRoom) {
+      const room = this.hostRoom;
+      const survivingGuests = room.state.players
+        .filter((p) => !p.isBot && p.id !== room.hostPlayerId && room.conns.has(p.id))
+        .sort((a, b) => a.seatIndex - b.seatIndex);
+
+      if ((room.state.phase === 'playing' || room.state.phase === 'finished') && survivingGuests.length > 0) {
+        // Graceful instant host handoff!
+        const nextHost = survivingGuests[0];
+        const nextEpoch = (room.state.migrationEpoch ?? 0) + 1;
+        const handedTokens = Array.from(room.tokens.entries());
+        for (const g of survivingGuests) {
+          const c = room.conns.get(g.id);
+          if (c) {
+            this.sendConn(c, {
+              type: 'host:handoff',
+              newHostId: nextHost.id,
+              epoch: nextEpoch,
+              tokens: g.id === nextHost.id ? handedTokens : undefined,
+            });
+          }
         }
+        window.setTimeout(() => this.teardown(), 120);
+        this.emit({ type: 'room:left' });
+        return;
+      }
+
+      for (const conn of room.conns.values()) {
+        this.sendConn(conn, { type: 'room:kicked', message: 'The host closed the lobby.' });
       }
       window.setTimeout(() => this.teardown(), 60);
       this.emit({ type: 'room:left' });

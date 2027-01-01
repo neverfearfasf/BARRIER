@@ -5,25 +5,30 @@ import {
   ChevronRight,
   HelpCircle,
   Lock,
+  Palette,
   Plus,
   Users,
   X,
 } from 'lucide-react';
-import { GameMode, MODE_INFO, TurnTimerOption } from '../../shared/gameEngine';
+import { GameMode, MODE_INFO, SeriesTarget, TurnTimerOption } from '../../shared/gameEngine';
+import { BoardTheme } from '../lib/themes';
 import { NeverfearLogo } from './BrandMark';
 
 interface HomeHubProps {
   p2pStatus: 'idle' | 'connecting' | 'connected' | 'error';
   playerName: string;
+  theme?: BoardTheme;
+  onCycleTheme?: () => void;
   onChangePlayerName: (name: string) => void;
   onCreateRoom: (opts: {
     roomName: string;
     mode: GameMode;
     passcode: string;
     turnTimerSec: TurnTimerOption;
+    seriesTarget: SeriesTarget;
   }) => void;
   onJoinRoom: (roomCode: string, passcode: string) => void;
-  onPlayLocalBot: (mode: GameMode) => void;
+  onPlayLocalBot: (mode: GameMode, seriesTarget: SeriesTarget) => void;
   onOpenHowToPlay: () => void;
   joinPromptCode: string | null;
   joinPromptNeedsPasscode: boolean;
@@ -104,6 +109,8 @@ function HeroMiniBoard() {
 export function HomeHub({
   p2pStatus,
   playerName,
+  theme,
+  onCycleTheme,
   onChangePlayerName,
   onCreateRoom,
   onJoinRoom,
@@ -119,6 +126,8 @@ export function HomeHub({
   const [showJoinModal, setShowJoinModal] = useState(false);
 
   const [createMode, setCreateMode] = useState<GameMode>('1v1');
+  const [createSeries, setCreateSeries] = useState<SeriesTarget>(1);
+  const [botSeries, setBotSeries] = useState<SeriesTarget>(1);
   const [roomName, setRoomName] = useState('');
   const [createPasscode, setCreatePasscode] = useState('');
   const [turnTimerSec, setTurnTimerSec] = useState<TurnTimerOption>(0);
@@ -139,6 +148,7 @@ export function HomeHub({
       mode: createMode,
       passcode: createPasscode.trim(),
       turnTimerSec,
+      seriesTarget: createSeries,
     });
     setShowCreateModal(false);
   };
@@ -160,9 +170,14 @@ export function HomeHub({
   };
 
   return (
-    <div className="min-h-screen bg-studio-canvas flex flex-col">
+    <div
+      className={`min-h-screen flex flex-col transition-colors duration-300 ${
+        theme ? '' : 'bg-studio-canvas'
+      }`}
+      style={theme?.canvasStyle}
+    >
       {/* Three-Zone Top Bar */}
-      <header className="w-full max-w-6xl mx-auto px-5 py-5 flex items-center justify-between gap-8">
+      <header className="w-full max-w-6xl mx-auto px-5 py-5 flex items-center justify-between gap-4 sm:gap-8">
         <NeverfearLogo size="md" />
 
         <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#A5AEBF]">
@@ -185,14 +200,32 @@ export function HomeHub({
           </button>
         </nav>
 
-        <button
-          type="button"
-          disabled={isConnecting}
-          onClick={() => setShowCreateModal(true)}
-          className="px-5 py-2.5 rounded-xl bg-[#FF5E5B] hover:bg-[#ff706d] disabled:opacity-60 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 shadow-[0_10px_24px_-10px_rgba(255,94,91,0.75)] cursor-pointer"
-        >
-          Create Lobby
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {theme && onCycleTheme && (
+            <button
+              type="button"
+              onClick={onCycleTheme}
+              title={`Board theme: ${theme.label} (click to switch)`}
+              aria-label={`Switch board theme (current: ${theme.label})`}
+              className="relative w-10 h-10 rounded-xl bg-[#1A1D25] hover:bg-[#242834] text-[#CBD2DF] flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Palette className="w-4 h-4" />
+              <span
+                className="absolute bottom-1.5 right-1.5 w-2 h-2 rounded-full ring-1 ring-[#1A1D25]"
+                style={{ backgroundColor: theme.swatch }}
+                aria-hidden="true"
+              />
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={isConnecting}
+            onClick={() => setShowCreateModal(true)}
+            className="px-5 py-2.5 rounded-xl bg-[#FF5E5B] hover:bg-[#ff706d] disabled:opacity-60 text-white text-sm font-semibold transition-colors whitespace-nowrap shrink-0 shadow-[0_10px_24px_-10px_rgba(255,94,91,0.75)] cursor-pointer"
+          >
+            Create Lobby
+          </button>
+        </div>
       </header>
 
       {/* Main Content */}
@@ -405,6 +438,26 @@ export function HomeHub({
             </div>
 
             <div>
+              <label className="block text-xs font-medium text-[#9BA3B4] mb-1.5">Format</label>
+              <div className="grid grid-cols-2 gap-2">
+                {([1, 2] as SeriesTarget[]).map((target) => (
+                  <button
+                    key={target}
+                    type="button"
+                    onClick={() => setCreateSeries(target)}
+                    className={`py-2 px-3 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                      createSeries === target
+                        ? 'bg-[#2B3140] text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.14)]'
+                        : 'bg-[#111318] text-[#9BA3B4] hover:text-white'
+                    }`}
+                  >
+                    {target === 1 ? 'Single Match' : 'Best of 3 Series'}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
               <label htmlFor="create-room-name" className="block text-xs font-medium text-[#9BA3B4] mb-1.5">
                 Lobby Name <span className="text-[#687082]">(optional)</span>
               </label>
@@ -571,14 +624,31 @@ export function HomeHub({
               </button>
             </div>
 
-            <div className="space-y-2.5 pt-1">
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              {([1, 2] as SeriesTarget[]).map((target) => (
+                <button
+                  key={target}
+                  type="button"
+                  onClick={() => setBotSeries(target)}
+                  className={`py-2 px-3 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+                    botSeries === target
+                      ? 'bg-[#2B3140] text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.14)]'
+                      : 'bg-[#111318] text-[#9BA3B4] hover:text-white'
+                  }`}
+                >
+                  {target === 1 ? 'Single Match' : 'Best of 3 Series'}
+                </button>
+              ))}
+            </div>
+
+            <div className="space-y-2.5">
               {(['1v1', '1v1v1v1', 'teams'] as GameMode[]).map((m) => (
                 <button
                   key={m}
                   type="button"
                   onClick={() => {
                     setShowBotModal(false);
-                    onPlayLocalBot(m);
+                    onPlayLocalBot(m, botSeries);
                   }}
                   className="w-full text-left p-4 rounded-2xl bg-[#12141A] hover:bg-[#1E222E] transition-colors flex items-center justify-between gap-3 cursor-pointer shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]"
                 >

@@ -5,8 +5,11 @@ import {
   ChatMessage,
   chooseBotAction,
   createInitialLocalGame,
+  createNextRoundState,
   GameMode,
   GameSnapshot,
+  recordRoundResignWin,
+  SeriesTarget,
   TurnTimerOption,
   WallOrientation,
 } from '../shared/gameEngine';
@@ -16,6 +19,13 @@ import { LobbyRoom } from './components/LobbyRoom';
 import { MatchArena } from './components/MatchArena';
 import { soundEngine } from './lib/audio';
 import { p2pClient, P2PEvent } from './lib/p2pClient';
+import {
+  BOARD_THEMES,
+  BoardThemeId,
+  loadSavedTheme,
+  saveTheme,
+  THEME_ORDER,
+} from './lib/themes';
 
 const NAME_STORAGE_KEY = 'barrier_player_name';
 
@@ -39,6 +49,7 @@ export default function App() {
   const [chat, setChat] = useState<ChatMessage[]>([]);
   const [showHowToPlay, setShowHowToPlay] = useState(false);
   const [muted, setMuted] = useState(() => soundEngine.isMuted());
+  const [themeId, setThemeId] = useState<BoardThemeId>(() => loadSavedTheme());
   const [toast, setToast] = useState<{ text: string; kind: 'info' | 'error' } | null>(null);
 
   const [joinPromptCode, setJoinPromptCode] = useState<string | null>(null);
@@ -64,6 +75,14 @@ export default function App() {
       // ignore
     }
   };
+
+  const handleCycleTheme = useCallback(() => {
+    setThemeId((curr) => {
+      const next = THEME_ORDER[(THEME_ORDER.indexOf(curr) + 1) % THEME_ORDER.length];
+      saveTheme(next);
+      return next;
+    });
+  }, []);
 
   const playFeedbackForState = useCallback((next: GameSnapshot, prev: GameSnapshot | null) => {
     if (next.phase === 'finished' && prev?.phase !== 'finished') {
@@ -137,6 +156,11 @@ export default function App() {
         setSessionMode('home');
         setP2pStatus('idle');
         showToast(ev.message, 'error');
+        return;
+      }
+
+      if (ev.type === 'room:notice') {
+        showToast(ev.message, 'info');
         return;
       }
 
@@ -221,6 +245,7 @@ export default function App() {
     mode: GameMode;
     passcode: string;
     turnTimerSec: TurnTimerOption;
+    seriesTarget: SeriesTarget;
   }) => {
     void p2pClient.createRoom({
       playerName: effectiveName,
@@ -228,6 +253,7 @@ export default function App() {
       mode: opts.mode,
       passcode: opts.passcode,
       turnTimerSec: opts.turnTimerSec,
+      seriesTarget: opts.seriesTarget,
     });
   };
 
@@ -240,12 +266,12 @@ export default function App() {
     });
   };
 
-  const handlePlayLocalBot = (mode: GameMode) => {
+  const handlePlayLocalBot = (mode: GameMode, seriesTarget: SeriesTarget = 1) => {
     if (localBotTimerRef.current) {
       window.clearTimeout(localBotTimerRef.current);
       localBotTimerRef.current = null;
     }
-    const localGame = createInitialLocalGame(mode, effectiveName, 0);
+    const localGame = createInitialLocalGame(mode, effectiveName, 0, seriesTarget);
     setGame(localGame);
     setMyPlayerId('local-human');
     setChat([]);
@@ -294,7 +320,17 @@ export default function App() {
     if (sessionMode === 'online') {
       p2pClient.sendAction('game:restart');
     } else {
-      handlePlayLocalBot(game.mode);
+      handlePlayLocalBot(game.mode, game.seriesTarget ?? 1);
+    }
+  };
+
+  const handleNextRound = () => {
+    if (!game) return;
+    if (sessionMode === 'online') {
+      p2pClient.sendAction('game:next_round');
+    } else {
+      setGame((curr) => (curr ? createNextRoundState(curr, false) : curr));
+      soundEngine.playClick();
     }
   };
 
@@ -303,14 +339,8 @@ export default function App() {
     if (sessionMode === 'online') {
       p2pClient.sendAction('game:resign');
     } else {
-      const winner = game.players.find((p) => p.seatIndex !== 0) ?? game.players[0];
-      setGame({
-        ...game,
-        phase: 'finished',
-        winnerSeat: winner.seatIndex,
-        winnerTeam: game.mode === 'teams' ? winner.team : null,
-        winReason: 'resign',
-      });
+      const me = game.players.find((p) => p.id === myPlayerId) ?? game.players[0];
+      setGame(recordRoundResignWin(game, me));
     }
   };
 
@@ -339,6 +369,7 @@ export default function App() {
           onLeave={handleExit}
           onChangeMode={(mode) => p2pClient.sendAction('lobby:mode', { mode })}
           onChangeTimer={(turnTimerSec) => p2pClient.sendAction('lobby:timer', { turnTimerSec })}
+          onChangeSeries={(seriesTarget) => p2pClient.sendAction('lobby:series', { seriesTarget })}
           onAddBot={() => p2pClient.sendAction('lobby:add_bot')}
           onRemovePlayer={(targetId) => p2pClient.sendAction('lobby:remove_player', { targetId })}
           onSwapSeats={(seatA, seatB) => p2pClient.sendAction('lobby:swap_seat', { seatA, seatB })}
@@ -352,6 +383,8 @@ export default function App() {
           isOnline={sessionMode === 'online'}
           chat={chat}
           muted={muted}
+          theme={BOARD_THEMES[themeId]}
+          onCycleTheme={handleCycleTheme}
           onToggleMute={() => setMuted(soundEngine.toggleMute())}
           onMove={handleMove}
           onPlaceWall={handlePlaceWall}
@@ -360,6 +393,7 @@ export default function App() {
             soundEngine.playInvalid();
           }}
           onRestart={handleRestart}
+          onNextRound={handleNextRound}
           onBackToLobby={() => p2pClient.sendAction('game:to_lobby')}
           onExit={handleExit}
           onResign={handleResign}
@@ -370,6 +404,8 @@ export default function App() {
         <HomeHub
           p2pStatus={p2pStatus}
           playerName={playerName}
+          theme={BOARD_THEMES[themeId]}
+          onCycleTheme={handleCycleTheme}
           onChangePlayerName={handleNameChange}
           onCreateRoom={handleCreateRoom}
           onJoinRoom={handleJoinRoom}

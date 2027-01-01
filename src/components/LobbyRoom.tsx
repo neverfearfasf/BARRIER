@@ -19,6 +19,7 @@ import {
   GameSnapshot,
   getSeatConfigs,
   MODE_INFO,
+  SeriesTarget,
   TEAM_META,
   TurnTimerOption,
 } from '../../shared/gameEngine';
@@ -31,6 +32,7 @@ interface LobbyRoomProps {
   onLeave: () => void;
   onChangeMode: (mode: GameMode) => void;
   onChangeTimer: (sec: TurnTimerOption) => void;
+  onChangeSeries: (target: SeriesTarget) => void;
   onAddBot: () => void;
   onRemovePlayer: (playerId: string) => void;
   onSwapSeats: (seatA: number, seatB: number) => void;
@@ -45,6 +47,7 @@ export function LobbyRoom({
   onLeave,
   onChangeMode,
   onChangeTimer,
+  onChangeSeries,
   onAddBot,
   onRemovePlayer,
   onSwapSeats,
@@ -307,6 +310,27 @@ export function LobbyRoom({
                       } ${isHost ? 'cursor-pointer' : 'cursor-default opacity-80'}`}
                     >
                       {sec === 0 ? 'Off' : `${sec}s`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <p className="text-xs text-[#8E96A8] mb-2">Format</p>
+                <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#111318]">
+                  {([1, 2] as SeriesTarget[]).map((target) => (
+                    <button
+                      key={target}
+                      type="button"
+                      disabled={!isHost}
+                      onClick={() => onChangeSeries(target)}
+                      className={`px-3 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                        (game.seriesTarget ?? 1) === target
+                          ? 'bg-[#282C38] text-[#F8FAFC] shadow-sm'
+                          : 'text-[#8E96A8] hover:text-[#E2E6EE]'
+                      } ${isHost ? 'cursor-pointer' : 'cursor-default opacity-80'}`}
+                    >
+                      {target === 1 ? 'Single' : 'Best of 3'}
                     </button>
                   ))}
                 </div>

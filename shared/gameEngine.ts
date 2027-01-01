@@ -6,6 +6,7 @@ export type WallOrientation = 'h' | 'v';
 export type GoalEdge = 'top' | 'bottom' | 'left' | 'right';
 export type TeamId = 'ember' | 'tide';
 export type TurnTimerOption = 0 | 30 | 60;
+export type SeriesTarget = 1 | 2; // 1 = Single Match, 2 = Best of 3
 export type RoomPhase = 'lobby' | 'playing' | 'finished';
 
 export function getBoardSize(mode: GameMode): number {
@@ -96,6 +97,11 @@ export interface GameSnapshot {
   winnerSeat: number | null;
   winnerTeam: TeamId | null;
   winReason: 'goal' | 'resign' | 'forfeit' | null;
+  seriesTarget?: SeriesTarget;
+  roundNumber?: number;
+  seriesWins?: Record<string, number>;
+  seriesComplete?: boolean;
+  migrationEpoch?: number;
   lastAction: LastAction | null;
 }
 
@@ -724,6 +730,16 @@ export function applyGameAction(
     const nextTurnDeadline =
       !won && state.turnTimerSec > 0 ? now + state.turnTimerSec * 1000 : null;
 
+    let seriesWins = state.seriesWins ?? {};
+    let seriesComplete = false;
+    const seriesTarget: SeriesTarget = state.seriesTarget ?? 1;
+    if (won) {
+      const winnerKey = state.mode === 'teams' && player.team ? player.team : player.id;
+      const updatedWins = (seriesWins[winnerKey] ?? 0) + 1;
+      seriesWins = { ...seriesWins, [winnerKey]: updatedWins };
+      seriesComplete = updatedWins >= seriesTarget;
+    }
+
     return {
       ok: true,
       state: {
@@ -736,6 +752,10 @@ export function applyGameAction(
         winnerSeat: won ? seatIndex : null,
         winnerTeam: won && state.mode === 'teams' ? player.team : null,
         winReason: won ? 'goal' : null,
+        seriesTarget,
+        roundNumber: state.roundNumber ?? 1,
+        seriesWins,
+        seriesComplete: won ? seriesComplete : false,
         turnDeadline: nextTurnDeadline,
         lastAction: {
           type: 'move',
@@ -922,10 +942,74 @@ export function chooseBotAction(state: GameSnapshot, seatIndex: number): GameAct
   return { type: 'move', to: bestMove };
 }
 
+export function recordRoundResignWin(state: GameSnapshot, resigningPlayer: PlayerState): GameSnapshot {
+  const opponents = state.players.filter((p) =>
+    state.mode === 'teams' ? p.team !== resigningPlayer.team : p.seatIndex !== resigningPlayer.seatIndex
+  );
+  const winner = opponents[0] ?? state.players[0];
+  const winnerKey = state.mode === 'teams' && winner.team ? winner.team : winner.id;
+  const seriesTarget: SeriesTarget = state.seriesTarget ?? 1;
+  const prevWins = state.seriesWins ?? {};
+  const nextCount = (prevWins[winnerKey] ?? 0) + 1;
+  return {
+    ...state,
+    phase: 'finished',
+    winnerSeat: winner.seatIndex,
+    winnerTeam: state.mode === 'teams' ? winner.team : null,
+    winReason: 'resign',
+    seriesTarget,
+    roundNumber: state.roundNumber ?? 1,
+    seriesWins: { ...prevWins, [winnerKey]: nextCount },
+    seriesComplete: nextCount >= seriesTarget,
+    turnDeadline: null,
+    lastAction: { type: 'resign', seatIndex: resigningPlayer.seatIndex, timestamp: Date.now() },
+  };
+}
+
+export function createNextRoundState(state: GameSnapshot, resetSeries = false): GameSnapshot {
+  const configs = getSeatConfigs(state.mode);
+  const nextPlayers = state.players
+    .map((p) => {
+      const seat = configs.find((c) => c.seatIndex === p.seatIndex) ?? configs[0];
+      return createPlayerStateFromSeat(seat, {
+        id: p.id,
+        name: p.name,
+        isBot: p.isBot,
+        isHost: p.isHost,
+        connected: p.connected,
+        mode: state.mode,
+      });
+    })
+    .sort((a, b) => a.seatIndex - b.seatIndex);
+
+  const nextRound = resetSeries ? 1 : (state.roundNumber ?? 1) + 1;
+  const starterIdx = (nextRound - 1) % Math.max(1, nextPlayers.length);
+  const now = Date.now();
+  return {
+    ...state,
+    boardSize: getBoardSize(state.mode),
+    players: nextPlayers,
+    walls: [],
+    activeSeat: nextPlayers[starterIdx]?.seatIndex ?? 0,
+    turnNumber: 1,
+    winnerSeat: null,
+    winnerTeam: null,
+    winReason: null,
+    seriesTarget: state.seriesTarget ?? 1,
+    roundNumber: nextRound,
+    seriesWins: resetSeries ? {} : state.seriesWins ?? {},
+    seriesComplete: false,
+    phase: 'playing',
+    turnDeadline: state.turnTimerSec > 0 ? now + state.turnTimerSec * 1000 : null,
+    lastAction: null,
+  };
+}
+
 export function createInitialLocalGame(
   mode: GameMode,
   humanName: string,
-  turnTimerSec: TurnTimerOption = 0
+  turnTimerSec: TurnTimerOption = 0,
+  seriesTarget: SeriesTarget = 1
 ): GameSnapshot {
   const boardSize = getBoardSize(mode);
   const seats = getSeatConfigs(mode);
@@ -957,6 +1041,11 @@ export function createInitialLocalGame(
     winnerSeat: null,
     winnerTeam: null,
     winReason: null,
+    seriesTarget,
+    roundNumber: 1,
+    seriesWins: {},
+    seriesComplete: false,
+    migrationEpoch: 0,
     lastAction: null,
   };
 }

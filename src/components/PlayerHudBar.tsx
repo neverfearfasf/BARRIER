@@ -25,6 +25,9 @@ interface PlayerHudBarProps {
   turnDeadline: number | null;
   turnTimerSec: number;
   compact?: boolean;
+  seriesWinsCount?: number;
+  seriesTarget?: number;
+  hudBg?: string;
 }
 
 export function PlayerHudBar({
@@ -41,6 +44,9 @@ export function PlayerHudBar({
   turnDeadline,
   turnTimerSec,
   compact = false,
+  seriesWinsCount = 0,
+  seriesTarget = 1,
+  hudBg = '#1A1D25',
 }: PlayerHudBarProps) {
   const maxWalls = MODE_INFO[mode].wallsEach;
   const resolvedBoardSize = boardSize ?? getBoardSize(mode);
@@ -68,10 +74,11 @@ export function PlayerHudBar({
 
   return (
     <div
-      className={`relative overflow-hidden rounded-2xl bg-[#1A1D25] transition-all duration-200 ${
+      className={`relative overflow-hidden rounded-2xl transition-all duration-200 ${
         compact ? 'px-3 py-2.5' : 'px-4 py-3'
       }`}
       style={{
+        backgroundColor: hudBg,
         boxShadow: isActive
           ? `0 0 0 1.5px ${player.color}, 0 14px 30px -12px ${player.color}66`
           : '0 0 0 1px rgba(255,255,255,0.07), 0 8px 20px -12px rgba(0,0,0,0.65)',
@@ -119,6 +126,22 @@ export function PlayerHudBar({
                 <WifiOff className="w-3.5 h-3.5 text-[#F5A623] shrink-0" aria-label="Disconnected" />
               )}
               {player.team && <TeamBadgeIcon team={player.team} color={player.color} size={13} />}
+              {seriesTarget > 1 && (
+                <span
+                  className="inline-flex items-center gap-0.5 ml-0.5 shrink-0"
+                  title={`${seriesWinsCount} of ${seriesTarget} round wins`}
+                >
+                  {Array.from({ length: seriesTarget }).map((_, i) => (
+                    <span
+                      key={i}
+                      className="w-2 h-2 rounded-full"
+                      style={{
+                        backgroundColor: i < seriesWinsCount ? '#FDE047' : 'rgba(255,255,255,0.16)',
+                      }}
+                    />
+                  ))}
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5 text-[11px] text-[#8E96A8] tabular-nums whitespace-nowrap">
